@@ -246,7 +246,7 @@ def _nbconvert(
         cmd.extend(
             [
                 "--execute",
-                "--ExecutePreprocessor.timeout=7200",
+                "--ExecutePreprocessor.timeout=43200",
                 f"--ExecutePreprocessor.kernel_name={env.get('MAGNET_REPORT_KERNEL', 'python3')}",
             ]
         )
