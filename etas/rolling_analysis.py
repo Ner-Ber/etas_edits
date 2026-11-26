@@ -1,11 +1,21 @@
 """Cache and load rolling ETAS / FINE forecast analysis.
 
-``update_cache`` is the expensive pass: per-seed intensity grids and Bayona
-scores. A later call recomputes only seeds, steps, or scores whose inputs
-changed (new realization files, a newer catalog, a different simulation count).
+``update_cache`` is the expensive pass: per-seed intensity grids, Bayona
+scores, per-window negative-binomial / binary conditional-likelihood tests,
+and soft background probabilities \(P_0 = \\mu / \\lambda\) at event times.
+A later call recomputes only inputs that changed (new realization files, a
+newer catalog, a different simulation count, rewritten intensity arrays, or
+event/parameter fingerprints for \(P_0\)).
 
 ``load_analysis`` only reads that cache. Notebooks that compare experiments
 should load one horizon directory at a time and concatenate ``store.scores``.
+Window-test rows are on disk as ``window_tests.csv``; call
+``window_distribution_tests(store)`` to load them (a no-op recompute when
+current). One row per simulated catalog is ``window_realization_counts.csv``;
+call ``window_realization_counts(store)`` (written on first use). Background
+probabilities are ``background_probability.csv``; call
+``background_probabilities(store)``. Magnitude likelihoods are
+``magnitude_likelihoods.csv``; call ``magnitude_likelihoods(store, ...)``.
 
 The command-line entry point is ``runnable_code/cache_rolling_analysis.py``.
 """
@@ -73,7 +83,7 @@ class AnalysisStore:
         if self._scores is None:
             frame = pd.read_csv(self.cache_dir / "scores.csv")
             for column in ("forecast_start", "forecast_end"):
-                frame[column] = pd.to_datetime(frame[column])
+                frame[column] = pd.to_datetime(frame[column], format="mixed")
             self._scores = frame
         return self._scores
 
@@ -228,6 +238,17 @@ _WINDOW_TEST_REGION: Any = None
 _WINDOW_TEST_EDGES: np.ndarray | None = None
 _WINDOW_TESTS_CSV = "window_tests.csv"
 _WINDOW_TESTS_JSON = "window_tests.json"
+_REALIZATION_COUNTS_CSV = "window_realization_counts.csv"
+_BG_PROB_CSV = "background_probability.csv"
+_BG_PROB_JSON = "background_probability.json"
+_MAGNITUDE_LIKELIHOODS_CSV = "magnitude_likelihoods.csv"
+_MAGNITUDE_LIKELIHOODS_JSON = "magnitude_likelihoods.json"
+_MAGNITUDE_LIKELIHOODS_PARTIAL_CSV = "magnitude_likelihoods.partial.csv"
+_MAGNITUDE_LIKELIHOODS_PARTIAL_JSON = "magnitude_likelihoods.partial.json"
+_LIKELIHOOD_COLUMNS = [
+    "population", "source", "seed", "time_unix", "magnitude",
+    "fine_likelihood", "etas_likelihood",
+]
 
 
 def _init_window_test_worker(region: Any, magnitude_edges: np.ndarray) -> None:
@@ -303,12 +324,18 @@ def window_distribution_tests(
     num_simulations: int = 200,
     progress: Callable[[str], None] | None = None,
     max_workers: int | None = None,
+    force: bool = False,
 ) -> pd.DataFrame:
     """Negative-binomial number test and binary conditional likelihood test per window.
 
     Both read the cached intensity. The number test uses the variance of the
     saved catalog sizes in that window. Results are written under the analysis
-    cache and reused when the simulation count and catalog fingerprint match.
+    cache and reused when the simulation count, catalog fingerprint, step count,
+    seed list, and intensity files match. A cache written before seeds were
+    recorded is kept and stamped with the current seeds. ``force`` recomputes
+    every window. Adding a realization, or filling a realization that was
+    missing from the intensity file, changes the seed-averaged rate, so that
+    horizon's tests are recomputed rather than patched.
     """
     import etas.bayona_evaluations as bayona_evaluations
 
@@ -318,7 +345,16 @@ def window_distribution_tests(
     json_path = cache_dir / _WINDOW_TESTS_JSON
     methods = list(store.methods)
     n_steps = int(store.manifest.get("n_steps", 0))
-    if _window_tests_match(json_path, csv_path, store.manifest, methods, num_simulations, n_steps):
+    arrays_fp = _window_test_arrays_fp(cache_dir)
+    recorded_fp = _read_json(json_path).get("arrays_fp") if json_path.is_file() else None
+    if (
+        not force
+        and recorded_fp == arrays_fp
+        and _window_tests_match(
+            json_path, csv_path, store.manifest, methods, num_simulations, n_steps,
+        )
+    ):
+        _remember_window_test_seeds(json_path, store.seeds)
         progress(
             f"window tests cached: {n_steps} steps, {len(methods)} methods, "
             f"{int(num_simulations)} binary likelihood simulations"
@@ -396,8 +432,10 @@ def window_distribution_tests(
     _write_json(json_path, {
         "num_simulations": int(num_simulations),
         "methods": methods,
+        "seeds": [int(seed) for seed in store.seeds],
         "catalog_fp": store.manifest.get("catalog_fp"),
         "n_steps": n_steps,
+        "arrays_fp": arrays_fp,
     })
     progress(
         f"window tests written: {frame['step_index'].nunique()} steps, "
@@ -455,13 +493,914 @@ def _window_tests_match(
         return False
     if int(meta.get("n_steps", -1)) != int(n_steps):
         return False
+    recorded_seeds = meta.get("seeds")
+    manifest_seeds = [int(seed) for seed in manifest.get("seeds", [])]
+    if recorded_seeds is not None and [int(seed) for seed in recorded_seeds] != manifest_seeds:
+        return False
     frame = pd.read_csv(csv_path, usecols=["step_index", "method"])
     return len(frame) == int(n_steps) * len(methods)
 
 
+def _window_test_arrays_fp(cache_dir: Path) -> str:
+    """Fingerprint of the per-window intensity files the tests read."""
+    rows = []
+    for path in sorted((cache_dir / "steps").glob("step_*.npz")):
+        stat = path.stat()
+        rows.append(f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}")
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def _remember_window_test_seeds(json_path: Path, seeds: Sequence[int]) -> None:
+    """Record seeds on a legacy window-test cache without recomputing it."""
+    meta = json.loads(json_path.read_text(encoding="utf-8"))
+    recorded = [int(seed) for seed in seeds]
+    if meta.get("seeds") == recorded:
+        return
+    if meta.get("seeds") is not None:
+        return
+    meta["seeds"] = recorded
+    _write_json(json_path, meta)
+
+
 def _read_window_tests(csv_path: Path) -> pd.DataFrame:
     frame = pd.read_csv(csv_path)
-    frame["forecast_start"] = pd.to_datetime(frame["forecast_start"])
+    frame["forecast_start"] = pd.to_datetime(frame["forecast_start"], format="mixed")
+    return frame
+
+
+def _instantaneous_etas_rates(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    t_days: np.ndarray,
+    hist_lat: np.ndarray,
+    hist_lon: np.ndarray,
+    hist_mag: np.ndarray,
+    hist_t: np.ndarray,
+    params: dict[str, Any],
+    *,
+    batch_size: int = 64,
+) -> np.ndarray:
+    """ETAS intensity density λ(x, y, t) at each target (lat, lon, t)."""
+    import etas.utility_functions as utility_functions
+
+    lat = np.asarray(lat, dtype=np.float64).ravel()
+    lon = np.asarray(lon, dtype=np.float64).ravel()
+    t_days = np.asarray(t_days, dtype=np.float64).ravel()
+    n = lat.size
+    mu = float(params["mu"])
+    rates = np.full(n, mu, dtype=np.float64)
+    hist_t = np.asarray(hist_t, dtype=np.float64).ravel()
+    if n == 0 or hist_t.size == 0:
+        return rates
+
+    hlat = np.radians(np.asarray(hist_lat, dtype=np.float64).ravel())
+    hlon = np.radians(np.asarray(hist_lon, dtype=np.float64).ravel())
+    hm = np.asarray(hist_mag, dtype=np.float64).ravel()
+    tlat = np.radians(lat)
+    tlon = np.radians(lon)
+
+    k0 = float(params["k0"])
+    a = float(params["a"])
+    d = float(params["d"])
+    gamma = float(params["gamma"])
+    rho = float(params["rho"])
+    c = float(params["c"])
+    tau = float(params["tau"])
+    omega = float(params["omega"])
+    mc = float(params["m_c"])
+    mag_gap = hm - mc
+    amplitude = k0 * np.exp(a * mag_gap)
+    core = d * np.exp(gamma * mag_gap)
+
+    for start in range(0, n, int(batch_size)):
+        stop = min(start + int(batch_size), n)
+        dt = t_days[start:stop, None] - hist_t[None, :]
+        past = dt > 0.0
+        if not np.any(past):
+            continue
+        dist_sq = np.square(utility_functions.haversine_km(
+            hlat[None, :], tlat[start:stop, None],
+            hlon[None, :], tlon[start:stop, None],
+        ))
+        spatial = amplitude[None, :] / (dist_sq + core[None, :]) ** (1.0 + rho)
+        g_vals = np.zeros_like(dt)
+        g_vals[past] = np.exp(-dt[past] / tau) / (dt[past] + c) ** (1.0 + omega)
+        rates[start:stop] = mu + np.sum(spatial * g_vals, axis=1)
+    return rates
+
+
+def _p0_from_rates(rates: np.ndarray, mu: float) -> np.ndarray:
+    rates = np.asarray(rates, dtype=np.float64)
+    out = np.full(rates.shape, np.nan, dtype=np.float64)
+    ok = np.isfinite(rates) & (rates > 0.0)
+    out[ok] = float(mu) / rates[ok]
+    return np.clip(out, 0.0, 1.0)
+
+
+def _params_from_fit(fit: dict[str, Any]) -> dict[str, Any]:
+    import etas.utility_functions as utility_functions
+
+    params = utility_functions.expand_theta_log10(dict(fit["theta"]))
+    params["m_c"] = float(fit["mc"])
+    return params
+
+
+def _window_params_map(horizon_dir: Path) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    for step_index, step_dir in _discover_steps(horizon_dir):
+        fit = _theta_from_step_dir(step_dir)
+        if fit is None:
+            continue
+        out[int(step_index)] = _params_from_fit(fit)
+    return out
+
+
+def _background_prob_events_fp(
+    cache_dir: Path,
+    methods: Sequence[str],
+    seeds: Sequence[int],
+) -> str:
+    rows: list[str] = []
+    for name in ("observed.npz", "training.npz"):
+        path = cache_dir / "events" / name
+        if path.is_file():
+            stat = path.stat()
+            rows.append(f"{name}:{stat.st_mtime_ns}:{stat.st_size}")
+    for method in methods:
+        for seed in seeds:
+            path = cache_dir / "events" / method / f"seed_{int(seed)}.npz"
+            if path.is_file():
+                stat = path.stat()
+                rows.append(f"{method}/seed_{int(seed)}:{stat.st_mtime_ns}:{stat.st_size}")
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def _step_theta_fp(cache_dir: Path) -> str:
+    rows: list[str] = []
+    for path in sorted((cache_dir / "steps").glob("step_*.json")):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        rows.append(f"{path.name}:{meta.get('theta_fp', '')}")
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def _background_prob_match(
+    json_path: Path,
+    csv_path: Path,
+    manifest: dict[str, Any],
+    methods: Sequence[str],
+    seeds: Sequence[int],
+    events_fp: str,
+    theta_fp: str,
+) -> bool:
+    if not json_path.is_file() or not csv_path.is_file():
+        return False
+    meta = json.loads(json_path.read_text(encoding="utf-8"))
+    if list(meta.get("methods", [])) != list(methods):
+        return False
+    if [int(seed) for seed in meta.get("seeds", [])] != [int(seed) for seed in seeds]:
+        return False
+    if meta.get("catalog_fp") != manifest.get("catalog_fp"):
+        return False
+    if int(meta.get("n_steps", -1)) != int(manifest.get("n_steps", -1)):
+        return False
+    if meta.get("events_fp") != events_fp:
+        return False
+    if meta.get("theta_fp") != theta_fp:
+        return False
+    return True
+
+
+def _p0_rows_for_catalog(
+    frame: pd.DataFrame,
+    *,
+    source: str,
+    seed: int,
+    windows: pd.DataFrame,
+    observed_history: pd.DataFrame,
+    window_params: dict[int, dict[str, Any]],
+    default_params: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Soft P0 for every event in ``frame`` across rolling windows."""
+    if frame is None or frame.empty or windows is None or windows.empty:
+        return []
+    history_t = observed_history["time_days"].to_numpy(dtype=float)
+    rows: list[dict[str, Any]] = []
+    epoch = pd.Timestamp("1970-01-01")
+    for window in windows.itertuples(index=False):
+        start = pd.Timestamp(window.forecast_start)
+        end = pd.Timestamp(window.forecast_end)
+        start_days = float((start - epoch) / pd.Timedelta("1D"))
+        end_days = float((end - epoch) / pd.Timedelta("1D"))
+        params = window_params.get(int(window.step_index), default_params)
+        event_t = frame["time_days"].to_numpy(dtype=float)
+        chosen = frame.loc[(event_t > start_days) & (event_t <= end_days)].copy()
+        if chosen.empty:
+            continue
+        chosen = chosen.sort_values("time_days")
+        base = observed_history.loc[history_t <= start_days]
+        hist_lat = np.concatenate([
+            base["latitude"].to_numpy(dtype=float),
+            chosen["latitude"].to_numpy(dtype=float),
+        ])
+        hist_lon = np.concatenate([
+            base["longitude"].to_numpy(dtype=float),
+            chosen["longitude"].to_numpy(dtype=float),
+        ])
+        hist_mag = np.concatenate([
+            base["magnitude"].to_numpy(dtype=float),
+            chosen["magnitude"].to_numpy(dtype=float),
+        ])
+        hist_t = np.concatenate([
+            base["time_days"].to_numpy(dtype=float),
+            chosen["time_days"].to_numpy(dtype=float),
+        ])
+        rates = _instantaneous_etas_rates(
+            chosen["latitude"].to_numpy(dtype=float),
+            chosen["longitude"].to_numpy(dtype=float),
+            chosen["time_days"].to_numpy(dtype=float),
+            hist_lat, hist_lon, hist_mag, hist_t, params,
+        )
+        mu = float(params["mu"])
+        p0 = _p0_from_rates(rates, mu)
+        for index, row in enumerate(chosen.itertuples(index=False)):
+            rows.append({
+                "source": source,
+                "seed": int(seed),
+                "step_index": int(window.step_index),
+                "time_days": float(row.time_days),
+                "longitude": float(row.longitude),
+                "latitude": float(row.latitude),
+                "magnitude": float(row.magnitude),
+                "mu": mu,
+                "rate": float(rates[index]),
+                "p0": float(p0[index]),
+            })
+    return rows
+
+
+def background_probabilities(
+    store: AnalysisStore,
+    *,
+    force: bool = False,
+    progress: Callable[[str], None] | None = None,
+) -> pd.DataFrame:
+    """Soft background probability \(P_0 = \\mu / \\lambda\) at each event time.
+
+    For each rolling window, history is the observed catalog up to the forecast
+    start plus earlier events from the same catalog inside that window. Results
+    are stored as ``background_probability.csv`` and reused when the catalog,
+    cached event files, step parameters, methods, and seeds match.
+    """
+    progress = progress or (lambda _message: None)
+    cache_dir = store.cache_dir
+    csv_path = cache_dir / _BG_PROB_CSV
+    json_path = cache_dir / _BG_PROB_JSON
+    methods = list(store.methods)
+    seeds = [int(seed) for seed in store.seeds]
+    events_fp = _background_prob_events_fp(cache_dir, methods, seeds)
+    theta_fp = _step_theta_fp(cache_dir)
+    if (
+        not force
+        and _background_prob_match(
+            json_path, csv_path, store.manifest, methods, seeds, events_fp, theta_fp,
+        )
+    ):
+        progress(
+            f"background probability cached: {int(store.manifest.get('n_steps', 0))} steps, "
+            f"{len(methods)} methods, {len(seeds)} seeds"
+        )
+        return pd.read_csv(csv_path)
+
+    windows = store.windows()
+    if windows.empty:
+        empty = pd.DataFrame(columns=[
+            "source", "seed", "step_index", "time_days", "longitude", "latitude",
+            "magnitude", "mu", "rate", "p0",
+        ])
+        empty.to_csv(csv_path, index=False)
+        _write_json(json_path, {
+            "methods": methods,
+            "seeds": seeds,
+            "catalog_fp": store.manifest.get("catalog_fp"),
+            "n_steps": int(store.manifest.get("n_steps", 0)),
+            "events_fp": events_fp,
+            "theta_fp": theta_fp,
+        })
+        progress("background probability: no windows")
+        return empty
+
+    window_params = _window_params_map(store.horizon_dir)
+    if not window_params:
+        raise FileNotFoundError(
+            f"No inversion parameters under {store.horizon_dir} for background probability"
+        )
+    default_params = next(iter(window_params.values()))
+    observed_history = pd.concat(
+        [store.training_frame(), store.observed_frame()],
+        ignore_index=True,
+    ).sort_values("time_days")
+
+    rows: list[dict[str, Any]] = []
+    progress("background probability: observed")
+    rows.extend(_p0_rows_for_catalog(
+        store.observed_frame(),
+        source="observed",
+        seed=-1,
+        windows=windows,
+        observed_history=observed_history,
+        window_params=window_params,
+        default_params=default_params,
+    ))
+    for method in methods:
+        for seed in seeds:
+            progress(f"background probability: {method} seed {seed}")
+            rows.extend(_p0_rows_for_catalog(
+                store.event_frame(method, seed),
+                source=method,
+                seed=int(seed),
+                windows=windows,
+                observed_history=observed_history,
+                window_params=window_params,
+                default_params=default_params,
+            ))
+
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        frame = pd.DataFrame(columns=[
+            "source", "seed", "step_index", "time_days", "longitude", "latitude",
+            "magnitude", "mu", "rate", "p0",
+        ])
+    else:
+        frame = frame.sort_values(
+            ["source", "seed", "time_days", "step_index"]
+        ).reset_index(drop=True)
+    frame.to_csv(csv_path, index=False)
+    _write_json(json_path, {
+        "methods": methods,
+        "seeds": seeds,
+        "catalog_fp": store.manifest.get("catalog_fp"),
+        "n_steps": int(store.manifest.get("n_steps", 0)),
+        "events_fp": events_fp,
+        "theta_fp": theta_fp,
+        "n_rows": int(len(frame)),
+    })
+    progress(
+        f"background probability written: {len(frame)} events "
+        f"({csv_path.name})"
+    )
+    return frame
+
+
+def _magnet_model_dir(config: dict[str, Any], repo_root: Path) -> Path | None:
+    magnet = config.get("magnet")
+    if not isinstance(magnet, dict):
+        return None
+    relative = magnet.get("model_dir")
+    if not relative:
+        return None
+    model_dir = (Path(repo_root) / str(relative)).resolve()
+    if not model_dir.is_dir():
+        return None
+    return model_dir
+
+
+def _magnitude_likelihood_meta(store: AnalysisStore, model_dir: Path) -> dict[str, Any]:
+    return {
+        "model_dir": str(Path(model_dir).resolve()),
+        "seeds": [int(seed) for seed in store.seeds],
+        "methods": list(store.methods),
+        "n_steps": int(store.manifest.get("n_steps", 0)),
+    }
+
+
+def _magnitude_likelihoods_match(
+    json_path: Path,
+    csv_path: Path,
+    meta: dict[str, Any],
+    events_fp: str,
+    theta_fp: str,
+) -> bool:
+    """True when a finished likelihood file matches this horizon.
+
+    Files written by the notebook only store model, seeds, methods, and step
+    count. Those stay valid. Files written here also store event and inversion
+    fingerprints, and a mismatch of either forces a recompute.
+    """
+    if not json_path.is_file() or not csv_path.is_file():
+        return False
+    stored = json.loads(json_path.read_text(encoding="utf-8"))
+    try:
+        same_model = Path(str(stored["model_dir"])).resolve() == Path(meta["model_dir"]).resolve()
+    except (KeyError, OSError):
+        return False
+    if not same_model:
+        return False
+    if [int(seed) for seed in stored.get("seeds", [])] != [int(seed) for seed in meta["seeds"]]:
+        return False
+    if list(stored.get("methods", [])) != list(meta["methods"]):
+        return False
+    if int(stored.get("n_steps", -1)) != int(meta["n_steps"]):
+        return False
+    if "events_fp" in stored and stored["events_fp"] != events_fp:
+        return False
+    if "theta_fp" in stored and stored["theta_fp"] != theta_fp:
+        return False
+    return True
+
+
+def _write_likelihood_frame(path: Path, frame: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    frame.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
+def _fine_magnitude_density(predictions, magnitudes, shift, stretch) -> np.ndarray:
+    """Per-event density from metrics.kumaraswamy_mixture_instance.
+
+    Same shift, stretch, and log Jacobian as
+    metrics.MinusLoglikelihoodConstShiftStretchLoss.
+    """
+    import tensorflow as tf
+    from eq_mag_prediction.forecasting import metrics
+
+    variable = metrics.kumaraswamy_mixture_instance(
+        np.asarray(predictions, dtype=np.float32)
+    )
+    shifted = (
+        np.asarray(magnitudes, dtype=np.float32).reshape(-1) - np.float32(shift)
+    ) / np.float32(stretch)
+    shifted = tf.maximum(shifted, np.float32(1e-10))
+    log_density = variable.log_prob(tf.cast(shifted, variable.dtype)) - np.log(float(stretch))
+    return np.asarray(np.exp(log_density), dtype=float).reshape(-1)
+
+
+def _gutenberg_richter_likelihood(times, magnitudes, window_beta: pd.DataFrame) -> np.ndarray:
+    """ETAS magnitude density via metrics.gr_likelihood and the window inversion."""
+    from eq_mag_prediction.forecasting import metrics
+
+    times = np.asarray(times, dtype=np.int64).reshape(-1)
+    magnitudes = np.asarray(magnitudes, dtype=float).reshape(-1)
+    starts = window_beta["start_unix"].to_numpy(dtype=np.int64)
+    index = np.searchsorted(starts, times, side="right") - 1
+    index = np.clip(index, 0, len(window_beta) - 1)
+    density = metrics.gr_likelihood(
+        magnitudes,
+        window_beta["beta"].to_numpy(dtype=float)[index],
+        window_beta["mc"].to_numpy(dtype=float)[index],
+    )
+    return np.asarray(density, dtype=float).reshape(-1)
+
+
+def _window_beta_table(cache_dir: Path) -> pd.DataFrame:
+    rows = []
+    for step_path in sorted((cache_dir / "steps").glob("step_*.json")):
+        meta = json.loads(step_path.read_text(encoding="utf-8"))
+        start = pd.to_datetime(meta["forecast_start"])
+        end = pd.to_datetime(meta["forecast_end"])
+        rows.append({
+            "step_index": int(meta["step_index"]),
+            "start_unix": int(start.value // 10**9),
+            "end_unix": int(end.value // 10**9),
+            "beta": float(meta["beta"]),
+            "mc": float(meta["mc"]),
+        })
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    return frame.sort_values("step_index").reset_index(drop=True)
+
+
+def _extend_observed_window(session, catalog, catalog_times, history_columns, start_unix, end_unix) -> None:
+    in_window = (catalog_times >= start_unix) & (catalog_times < end_unix)
+    if not np.any(in_window):
+        return
+    observed_window = catalog.loc[in_window, history_columns].copy()
+    observed_window["time"] = catalog_times[in_window]
+    session.extend_likelihood_history(observed_window)
+
+
+def _compute_magnitude_likelihoods(
+    store: AnalysisStore,
+    model_dir: Path,
+    meta: dict[str, Any],
+    events_fp: str,
+    theta_fp: str,
+    progress: Callable[[str], None],
+) -> pd.DataFrame:
+    """Score observed splits and every loaded realization, checkpointing each window."""
+    import tensorflow as tf
+
+    import etas.magnet_inference as magnet_inference
+    import etas.magnet_inference_cache as magnet_inference_cache
+    from eq_mag_prediction.forecasting import one_region_model
+    from eq_mag_prediction.forecasting import training_examples
+
+    for device in tf.config.list_physical_devices("GPU"):
+        try:
+            tf.config.experimental.set_memory_growth(device, True)
+        except RuntimeError:
+            pass
+
+    cache_dir = store.cache_dir
+    csv_path = cache_dir / _MAGNITUDE_LIKELIHOODS_CSV
+    json_path = cache_dir / _MAGNITUDE_LIKELIHOODS_JSON
+    partial_csv = cache_dir / _MAGNITUDE_LIKELIHOODS_PARTIAL_CSV
+    partial_json = cache_dir / _MAGNITUDE_LIKELIHOODS_PARTIAL_JSON
+    window_beta = _window_beta_table(cache_dir)
+    if window_beta.empty:
+        raise FileNotFoundError(f"No step parameter files under {cache_dir / 'steps'}")
+
+    finished_meta = {
+        **meta,
+        "events_fp": events_fp,
+        "theta_fp": theta_fp,
+    }
+    partial_meta = json.loads(partial_json.read_text(encoding="utf-8")) if partial_json.is_file() else {}
+    resume = (
+        partial_csv.is_file()
+        and partial_meta.get("model_dir") == meta["model_dir"]
+        and [int(seed) for seed in partial_meta.get("seeds", [])] == meta["seeds"]
+        and list(partial_meta.get("methods", [])) == meta["methods"]
+        and int(partial_meta.get("n_steps", -1)) == int(meta["n_steps"])
+        and partial_meta.get("events_fp") == events_fp
+        and partial_meta.get("theta_fp") == theta_fp
+    )
+    observed_done = bool(partial_meta.get("observed", False)) if resume else False
+    if resume and observed_done:
+        progress(f"magnitude likelihoods resuming from {partial_csv.name}")
+        rows = pd.read_csv(partial_csv)
+        done_steps = {int(step) for step in partial_meta.get("completed_steps", [])}
+    else:
+        rows = pd.DataFrame(columns=_LIKELIHOOD_COLUMNS)
+        done_steps = set()
+        observed_done = False
+    if observed_done and set(window_beta["step_index"].astype(int)) <= done_steps:
+        _write_likelihood_frame(csv_path, rows)
+        _write_json(json_path, finished_meta)
+        partial_csv.unlink(missing_ok=True)
+        partial_json.unlink(missing_ok=True)
+        progress(f"magnitude likelihoods written: {len(rows)} events ({csv_path.name})")
+        return rows
+
+    def _flush(observed: bool) -> None:
+        _write_likelihood_frame(partial_csv, rows)
+        _write_json(partial_json, {
+            **finished_meta,
+            "observed": observed,
+            "completed_steps": sorted(done_steps),
+        })
+
+    magnet_session = magnet_inference.get_magnet_generator(model_dir).session
+    magnet_session.warm()
+    domain = magnet_session.original_domain
+    shift = float(magnet_session.magnitude_shift)
+    stretch = float(magnet_session.pdf_support_stretch)
+
+    if not observed_done:
+        labels = training_examples.magnitude_prediction_labels(domain)
+        features_and_models = one_region_model.load_features_and_construct_models(
+            domain,
+            magnet_session.all_encoders,
+            str(model_dir),
+            cache_dir=str(magnet_session.cache_dir),
+            scaler_saving_dir=None,
+        )
+        event_times = magnet_inference_cache.catalog_times_to_unix_seconds(domain.event_times)
+        event_magnitudes = np.asarray(domain.event_magnitudes, dtype=float)
+        observed_rows = []
+        split_bounds = (
+            ("before_test", "train", domain.train_start_time, domain.validation_start_time),
+            ("before_test", "validation", domain.validation_start_time, domain.test_start_time),
+            ("test", "test", domain.test_start_time, domain.test_end_time),
+        )
+        for population, set_name, start_time, end_time in split_bounds:
+            mask = (event_times >= int(start_time)) & (event_times < int(end_time))
+            magnitudes = event_magnitudes[mask]
+            label_count = int(np.asarray(getattr(labels, f"{set_name}_labels")).reshape(-1).size)
+            if magnitudes.size != label_count:
+                raise RuntimeError(
+                    f"{set_name} feature rows ({label_count}) do not match "
+                    f"catalog events ({magnitudes.size})"
+                )
+            slice_index = {"train": 0, "validation": 1, "test": 2}[set_name]
+            predictions = np.asarray(
+                magnet_session.loaded_model.predict(
+                    one_region_model.features_in_order(features_and_models, slice_index),
+                    verbose=0,
+                )
+            )
+            times = event_times[mask]
+            observed_rows.append(pd.DataFrame({
+                "population": population,
+                "source": "observed",
+                "seed": -1,
+                "time_unix": times.astype(np.int64),
+                "magnitude": magnitudes,
+                "fine_likelihood": _fine_magnitude_density(predictions, magnitudes, shift, stretch),
+                "etas_likelihood": _gutenberg_richter_likelihood(times, magnitudes, window_beta),
+            }))
+        observed = pd.concat(observed_rows, ignore_index=True)
+        test_times = observed.loc[observed["population"] == "test", "time_unix"].to_numpy(dtype=np.int64)
+        starts = window_beta["start_unix"].to_numpy(dtype=np.int64)
+        ends = window_beta["end_unix"].to_numpy(dtype=np.int64)
+        outside_test = int(np.sum((test_times < int(starts[0])) | (test_times >= int(ends[-1]))))
+        if outside_test:
+            progress(
+                f"{outside_test} test events fall outside the cached forecast windows; "
+                "their ETAS density uses the nearest window's Gutenberg–Richter parameters."
+            )
+        rows = pd.concat([observed, rows], ignore_index=True)
+        observed_done = True
+        _flush(True)
+
+    catalog = domain.earthquakes_catalog
+    catalog_times = magnet_inference_cache.catalog_times_to_unix_seconds(catalog["time"])
+    history_columns = [
+        column for column in ("longitude", "latitude", "magnitude", "depth")
+        if column in catalog.columns
+    ]
+    pre_test_mask = catalog_times < int(domain.test_start_time)
+    pre_test = catalog.loc[pre_test_mask, history_columns].copy()
+    pre_test["time"] = catalog_times[pre_test_mask]
+    magnet_session.set_likelihood_history(pre_test)
+
+    catalogs: dict[tuple[str, int], tuple[pd.DataFrame, np.ndarray] | None] = {}
+    for method in meta["methods"]:
+        for seed in meta["seeds"]:
+            frame = store.event_frame(method, int(seed))
+            if len(frame) == 0 or frame["time_days"].isna().all():
+                catalogs[(method, int(seed))] = None
+                continue
+            event_clock = pd.Timestamp("1970-01-01") + pd.to_timedelta(frame["time_days"], unit="D")
+            unix = np.asarray(
+                magnet_inference_cache.catalog_times_to_unix_seconds(event_clock),
+                dtype=np.int64,
+            )
+            catalogs[(method, int(seed))] = (frame, unix)
+
+    n_windows = len(window_beta)
+    forecast_parts: list[pd.DataFrame] = []
+    for window_number, window in window_beta.iterrows():
+        start_unix = int(window["start_unix"])
+        end_unix = int(window["end_unix"])
+        step_index = int(window["step_index"])
+        if step_index in done_steps:
+            _extend_observed_window(
+                magnet_session, catalog, catalog_times, history_columns, start_unix, end_unix,
+            )
+            continue
+        if window_number % 10 == 0 or window_number == n_windows - 1:
+            progress(f"magnitude likelihoods: window {step_index + 1}/{n_windows}")
+        for method in meta["methods"]:
+            for seed in meta["seeds"]:
+                prepared = catalogs[(method, int(seed))]
+                if prepared is None:
+                    continue
+                frame, unix = prepared
+                chosen = np.flatnonzero((unix >= start_unix) & (unix < end_unix))
+                if chosen.size == 0:
+                    continue
+                part = frame.iloc[chosen][["longitude", "latitude", "magnitude"]].copy()
+                part["time"] = unix[chosen]
+                forecast_parts.append(pd.DataFrame({
+                    "population": "forecast",
+                    "source": method,
+                    "seed": int(seed),
+                    "time_unix": part["time"].to_numpy(dtype=np.int64),
+                    "magnitude": part["magnitude"].to_numpy(dtype=float),
+                    "fine_likelihood": _fine_magnitude_density(
+                        magnet_session.mixture_parameters(part),
+                        part["magnitude"],
+                        shift,
+                        stretch,
+                    ),
+                    "etas_likelihood": _gutenberg_richter_likelihood(
+                        part["time"], part["magnitude"], window_beta,
+                    ),
+                }))
+        _extend_observed_window(
+            magnet_session, catalog, catalog_times, history_columns, start_unix, end_unix,
+        )
+        done_steps.add(step_index)
+        if forecast_parts:
+            rows = pd.concat([rows, *forecast_parts], ignore_index=True)
+            forecast_parts = []
+        _flush(True)
+
+    if forecast_parts:
+        rows = pd.concat([rows, *forecast_parts], ignore_index=True)
+    _write_likelihood_frame(csv_path, rows)
+    _write_json(json_path, finished_meta)
+    partial_csv.unlink(missing_ok=True)
+    partial_json.unlink(missing_ok=True)
+    progress(f"magnitude likelihoods written: {len(rows)} events ({csv_path.name})")
+    return rows
+
+
+def magnitude_likelihoods(
+    store: AnalysisStore,
+    *,
+    config_path: Path,
+    repo_root: Path,
+    force: bool = False,
+    progress: Callable[[str], None] | None = None,
+) -> pd.DataFrame:
+    """FINE and ETAS magnitude densities for the labeled catalog and every realization.
+
+    Results are ``analysis_cache/magnitude_likelihoods.csv``. A finished file
+    for the same model, seeds, methods, and step count is loaded. While a new
+    file is being built, each finished window is appended to
+    ``magnitude_likelihoods.partial.csv`` so a stopped run can continue.
+    """
+    progress = progress or (lambda _message: None)
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    csv_path = store.cache_dir / _MAGNITUDE_LIKELIHOODS_CSV
+    json_path = store.cache_dir / _MAGNITUDE_LIKELIHOODS_JSON
+    model_dir = _magnet_model_dir(config, Path(repo_root))
+    if model_dir is None:
+        progress("magnitude likelihoods skipped: config has no MAGNET model directory")
+        if csv_path.is_file() and not force:
+            return pd.read_csv(csv_path)
+        return pd.DataFrame(columns=_LIKELIHOOD_COLUMNS)
+
+    meta = _magnitude_likelihood_meta(store, model_dir)
+    events_fp = _background_prob_events_fp(store.cache_dir, meta["methods"], meta["seeds"])
+    theta_fp = _step_theta_fp(store.cache_dir)
+    if (
+        not force
+        and _magnitude_likelihoods_match(json_path, csv_path, meta, events_fp, theta_fp)
+    ):
+        progress(
+            f"magnitude likelihoods cached: {int(meta['n_steps'])} steps, "
+            f"{len(meta['methods'])} methods, {len(meta['seeds'])} seeds"
+        )
+        return pd.read_csv(csv_path)
+    return _compute_magnitude_likelihoods(
+        store, model_dir, meta, events_fp, theta_fp, progress,
+    )
+
+
+def window_realization_counts(
+    store: AnalysisStore,
+    *,
+    force: bool = False,
+    progress: Callable[[str], None] | None = None,
+) -> pd.DataFrame:
+    """One row per saved catalog in each forecast window.
+
+    ``n_events`` counts catalog events inside the window. ``n_forecast`` is
+    that realization's expected count: background plus its own triggered
+    field, summed over the forecast grid and scaled by the Gutenberg–Richter
+    magnitude mass. ``n_observed`` and the delta columns are the window
+    values, repeated across seeds. The table is written to
+    ``analysis_cache/window_realization_counts.csv`` and reused unless
+    ``force`` is set.
+    """
+    import etas.csep_utils as csep_utils
+
+    progress = progress or (lambda _message: None)
+    path = store.cache_dir / _REALIZATION_COUNTS_CSV
+    if path.is_file() and not force:
+        progress(f"realization counts cached: {path.name}")
+        return _read_realization_counts(path)
+
+    origin = pd.Timestamp("1970-01-01")
+    windows = store.windows()
+    if windows.empty:
+        frame = pd.DataFrame(
+            columns=[
+                "step_index", "forecast_start", "forecast_end", "method", "seed",
+                "n_events", "n_forecast", "n_observed",
+                "nbd_delta1", "nbd_delta2", "poisson_delta1", "poisson_delta2",
+            ]
+        )
+        frame.to_csv(path, index=False)
+        return frame
+
+    step_index = windows["step_index"].to_numpy(dtype=int)
+    start_days = (
+        (windows["forecast_start"] - origin) / pd.Timedelta("1D")
+    ).to_numpy(dtype=float)
+    end_days = (
+        (windows["forecast_end"] - origin) / pd.Timedelta("1D")
+    ).to_numpy(dtype=float)
+    pieces = []
+    for method in store.methods:
+        for seed in store.seeds:
+            days = np.sort(
+                store.event_frame(method, int(seed))["time_days"].to_numpy(dtype=float)
+            )
+            left = np.searchsorted(days, start_days, side="right")
+            right = np.searchsorted(days, end_days, side="right")
+            pieces.append(pd.DataFrame({
+                "step_index": step_index,
+                "forecast_start": windows["forecast_start"].to_numpy(),
+                "forecast_end": windows["forecast_end"].to_numpy(),
+                "method": method,
+                "seed": int(seed),
+                "n_events": (right - left).astype(int),
+            }))
+    frame = pd.concat(pieces, ignore_index=True)
+
+    grid = np.load(store.cache_dir / "grid.npz")
+    magnitude_edges = np.asarray(grid["magnitude_edges"], dtype=float)
+    forecast_steps: list[int] = []
+    forecast_methods: list[str] = []
+    forecast_seeds: list[int] = []
+    forecast_counts: list[float] = []
+    step_paths = sorted((store.cache_dir / "steps").glob("step_*.json"))
+    for index, meta_path in enumerate(step_paths, start=1):
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        with np.load(meta_path.with_suffix(".npz")) as arrays:
+            probabilities = csep_utils.gr_magnitude_probabilities(
+                magnitude_edges, float(meta["beta"]), float(meta["mc"]),
+            )
+            magnitude_mass = float(np.sum(probabilities))
+            background_sum = float(np.sum(arrays["background"]))
+            names = set(arrays.files)
+            step = int(meta["step_index"])
+            for method in store.methods:
+                for seed in store.seeds:
+                    name = f"{method}__{int(seed)}"
+                    if name not in names:
+                        continue
+                    triggered_sum = float(np.sum(arrays[name]))
+                    forecast_steps.append(step)
+                    forecast_methods.append(method)
+                    forecast_seeds.append(int(seed))
+                    forecast_counts.append((background_sum + triggered_sum) * magnitude_mass)
+        if index == 1 or index % 250 == 0 or index == len(step_paths):
+            progress(f"realization expected counts: {index}/{len(step_paths)} steps")
+    if forecast_steps:
+        frame = frame.merge(
+            pd.DataFrame({
+                "step_index": forecast_steps,
+                "method": forecast_methods,
+                "seed": forecast_seeds,
+                "n_forecast": forecast_counts,
+            }),
+            on=["step_index", "method", "seed"],
+            how="left",
+        )
+    else:
+        frame["n_forecast"] = np.nan
+
+    tests_path = store.cache_dir / _WINDOW_TESTS_CSV
+    if tests_path.is_file():
+        tests = pd.read_csv(tests_path)
+        keep = [
+            column for column in (
+                "step_index", "method", "n_observed", "nbd_delta1", "nbd_delta2",
+            )
+            if column in tests.columns
+        ]
+        frame = frame.merge(tests[keep], on=["step_index", "method"], how="left")
+    elif "n_observed" not in frame.columns:
+        frame["n_observed"] = np.nan
+
+    scores = store.scores
+    score_columns = [
+        column for column in ("poisson_delta1", "poisson_delta2")
+        if column in scores.columns
+    ]
+    if score_columns:
+        frame = frame.merge(
+            scores[["step_index", "method", *score_columns]],
+            on=["step_index", "method"],
+            how="left",
+        )
+    if "n_observed" not in frame.columns and "n_observed" in scores.columns:
+        frame = frame.merge(
+            scores[["step_index", "method", "n_observed"]],
+            on=["step_index", "method"],
+            how="left",
+        )
+
+    column_order = [
+        "step_index", "forecast_start", "forecast_end", "method", "seed",
+        "n_events", "n_forecast", "n_observed",
+        "nbd_delta1", "nbd_delta2", "poisson_delta1", "poisson_delta2",
+    ]
+    for column in column_order:
+        if column not in frame.columns:
+            frame[column] = np.nan
+    frame = frame[column_order].sort_values(
+        ["step_index", "method", "seed"],
+    ).reset_index(drop=True)
+    frame.to_csv(path, index=False)
+    progress(
+        f"realization counts written: {len(frame)} rows, "
+        f"{frame['step_index'].nunique()} windows ({path.name})"
+    )
+    return _read_realization_counts(path)
+
+
+def _read_realization_counts(path: Path) -> pd.DataFrame:
+    frame = pd.read_csv(path)
+    for column in ("forecast_start", "forecast_end"):
+        if column in frame.columns:
+            frame[column] = pd.to_datetime(frame[column], format="mixed")
     return frame
 
 
@@ -492,10 +1431,22 @@ def update_cache(
     methods: Sequence[str] = ("etas", "FINE"),
     dh: float = 0.1,
     num_simulations: int = 200,
+    n_realizations: int | None = None,
     labels: dict[str, str] | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> CacheUpdate:
-    """Fill or refresh the cache. Unchanged seeds and scores are left on disk."""
+    """Fill or refresh the cache. Unchanged seeds and scores are left on disk.
+
+    After intensity / Bayona scores are current, also refreshes
+    ``window_tests.csv`` (negative-binomial and binary conditional likelihood)
+    and ``background_probability.csv`` (\(P_0 = \\mu / \\lambda\) at event times).
+    Those secondary caches are reused when their inputs match; rewriting
+    intensity or event files invalidates them.
+
+    ``n_realizations`` caps how many catalogs are used per method in each
+    window: the lowest seed ids, or every catalog when fewer exist. A window
+    that already has at least those realizations cached is left as it is.
+    """
     horizon_dir = Path(horizon_dir)
     cache_dir = cache_dir_for(horizon_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -511,6 +1462,7 @@ def update_cache(
                 methods=list(methods),
                 dh=float(dh),
                 num_simulations=int(num_simulations),
+                n_realizations=None if n_realizations is None else int(n_realizations),
                 labels=dict(DEFAULT_LABELS if labels is None else labels),
                 progress=progress or (lambda _message: None),
             )
@@ -527,6 +1479,7 @@ def _update_locked(
     methods: list[str],
     dh: float,
     num_simulations: int,
+    n_realizations: int | None,
     labels: dict[str, str],
     progress: Callable[[str], None],
 ) -> CacheUpdate:
@@ -538,13 +1491,23 @@ def _update_locked(
     step_pairs = _discover_steps(horizon_dir)
     if not step_pairs:
         raise FileNotFoundError(f"No step_* directories under {horizon_dir}")
+    _check_n_realizations(n_realizations)
     if _cache_is_current(
         cache_dir, step_pairs, methods, dh, num_simulations, catalog_fp,
+        n_realizations=n_realizations,
     ):
         manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
         progress(
             f"cache up to date: {manifest.get('n_steps', 0)} steps, "
             f"{len(manifest.get('seeds', []))} seeds"
+        )
+        store = AnalysisStore(horizon_dir, cache_dir, manifest)
+        window_distribution_tests(
+            store, num_simulations=num_simulations, progress=progress,
+        )
+        background_probabilities(store, progress=progress)
+        magnitude_likelihoods(
+            store, config_path=config_path, repo_root=repo_root, progress=progress,
         )
         return CacheUpdate(cache_dir, int(manifest.get("n_steps", 0)), 0, 0, 0, 0)
 
@@ -590,7 +1553,8 @@ def _update_locked(
         step_ids.append(step_index)
         fit = _theta_from_step_dir(step_dir) or fallback
         present = {
-            method: _forecast_files(step_dir, method) for method in methods
+            method: _limit_realizations(_forecast_files(step_dir, method), n_realizations)
+            for method in methods
         }
         for method, files in present.items():
             for seed, path in files.items():
@@ -621,6 +1585,7 @@ def _update_locked(
             rate_simulation=rate_simulation,
             utility_functions=utility_functions,
             bayona_evaluations=bayona_evaluations,
+            n_realizations=n_realizations,
         )
         backgrounds_computed += counts["backgrounds"]
         seeds_computed += counts["seeds"]
@@ -641,7 +1606,7 @@ def _update_locked(
         cache_dir, observed, region, study_poly, float(fallback["m_ref"]),
         span_start, span_end, catalog_fp, csep_utils,
     )
-    seeds = _common_seeds(step_pairs, methods)
+    seeds = _common_seeds(step_pairs, methods, n_realizations=n_realizations)
     _write_aggregates(cache_dir, methods, seeds, magnitude_edges, csep_utils)
     _write_scores_table(cache_dir, step_ids)
     manifest = {
@@ -651,6 +1616,7 @@ def _update_locked(
         "num_simulations": num_simulations,
         "methods": methods,
         "seeds": seeds,
+        "n_realizations": n_realizations,
         "mc": float(config.get("mc", fallback["mc"])),
         "catalog_path": str(catalog_path),
         "catalog_fp": catalog_fp,
@@ -677,6 +1643,14 @@ def _update_locked(
             f"{summary.seeds_computed} seeds, {summary.steps_rescored} scores, "
             f"{summary.events_written} event files"
         )
+    store = AnalysisStore(horizon_dir, cache_dir, manifest)
+    window_distribution_tests(
+        store, num_simulations=num_simulations, progress=progress,
+    )
+    background_probabilities(store, progress=progress)
+    magnitude_likelihoods(
+        store, config_path=config_path, repo_root=repo_root, progress=progress,
+    )
     return summary
 
 
@@ -687,6 +1661,7 @@ def _cache_is_current(
     dh: float,
     num_simulations: int,
     catalog_fp: str,
+    n_realizations: int | None = None,
 ) -> bool:
     """True when every realization file and score already matches the cache."""
     manifest_path = cache_dir / "manifest.json"
@@ -721,7 +1696,10 @@ def _cache_is_current(
         windows = _load_windows(step_dir)
         if windows is None:
             continue
-        present = {method: _forecast_files(step_dir, method) for method in methods}
+        present = {
+            method: _limit_realizations(_forecast_files(step_dir, method), n_realizations)
+            for method in methods
+        }
         if not any(present.values()):
             continue
         for method, files in present.items():
@@ -742,14 +1720,22 @@ def _cache_is_current(
             "num_simulations": num_simulations,
             "window": [start, end],
         })
+        array_path = cache_dir / "steps" / f"{step_dir.name}.npz"
+        files_ready = _cached_realizations_ready(
+            meta.get("files"), file_fps, n_realizations=n_realizations,
+        )
+        score_ready = meta.get("score_key") == score_key or (
+            n_realizations is not None and meta.get("files") != file_fps and files_ready
+        )
         if (
-            meta.get("files") != file_fps
+            not files_ready
             or meta.get("catalog_fp") != catalog_fp
             or meta.get("forecast_start") != start
             or meta.get("forecast_end") != end
-            or meta.get("score_key") != score_key
-            or not (cache_dir / "steps" / f"{step_dir.name}.npz").is_file()
+            or not score_ready
+            or not array_path.is_file()
             or not (cache_dir / "scores" / f"{step_dir.name}.json").is_file()
+            or not _arrays_cover_files(array_path, file_fps)
         ):
             return False
     for method, seeds in file_index.items():
@@ -762,7 +1748,7 @@ def _cache_is_current(
             if meta.get("fingerprint") != fingerprint or not _events_have_time(data_path):
                 return False
     for method in methods:
-        for seed in _common_seeds(step_pairs, methods):
+        for seed in _common_seeds(step_pairs, methods, n_realizations=n_realizations):
             if not (cache_dir / "agg" / f"seed_{seed}__{method}.npy").is_file():
                 return False
     return True
@@ -795,6 +1781,7 @@ def _update_step(
     rate_simulation: Any,
     utility_functions: Any,
     bayona_evaluations: Any,
+    n_realizations: int | None = None,
 ) -> dict[str, int]:
     meta_path = cache_dir / "steps" / f"{step_name}.json"
     array_path = cache_dir / "steps" / f"{step_name}.npz"
@@ -822,15 +1809,22 @@ def _update_step(
         "num_simulations": num_simulations,
         "window": [start.isoformat(), end.isoformat()],
     })
+    files_ready = _cached_realizations_ready(
+        meta.get("files"), file_fps, n_realizations=n_realizations,
+    )
+    score_ready = meta.get("score_key") == score_key or (
+        n_realizations is not None and meta.get("files") != file_fps and files_ready
+    )
     if (
         meta.get("theta_fp") == theta_fp
         and meta.get("forecast_start") == start.isoformat()
         and meta.get("forecast_end") == end.isoformat()
         and meta.get("catalog_fp") == catalog_fp
-        and meta.get("files") == file_fps
-        and meta.get("score_key") == score_key
+        and files_ready
+        and score_ready
         and score_path.is_file()
         and array_path.is_file()
+        and _arrays_cover_files(array_path, file_fps)
     ):
         return {"backgrounds": 0, "seeds": 0, "rescored": 0}
     arrays = _read_arrays(array_path)
@@ -872,17 +1866,14 @@ def _update_step(
                 continue
             frame = pd.read_csv(path)
             if frame.empty:
-                triggered = None
+                triggered = np.zeros(cell_lat.size, dtype=float)
             else:
                 triggered = _triggered_counts(
                     frame, float(fit["m_ref"]), study_poly,
                     t_start_days, t_end_days, cell_lat, cell_lon, cell_area, params,
                     csep_utils, rate_simulation,
                 )
-            if triggered is None:
-                arrays.pop(array_name, None)
-            else:
-                arrays[array_name] = np.asarray(triggered, dtype=np.float32)
+            arrays[array_name] = np.asarray(triggered, dtype=np.float32)
             seeds_computed += 1
 
     for array_name in list(arrays):
@@ -1238,13 +2229,51 @@ def _region_from_fit(fit: dict[str, Any], dh: float, csep_utils: Any) -> tuple[A
     return region, study_poly, edges
 
 
+def _check_n_realizations(n_realizations: int | None) -> None:
+    if n_realizations is not None and int(n_realizations) < 1:
+        raise ValueError("n_realizations must be at least 1")
+
+
+def _limit_realizations(
+    files: dict[int, Path],
+    n_realizations: int | None,
+) -> dict[int, Path]:
+    """Keep the lowest seed ids, at most ``n_realizations`` catalogs."""
+    if n_realizations is None or len(files) <= int(n_realizations):
+        return files
+    chosen = sorted(files)[: int(n_realizations)]
+    return {seed: files[seed] for seed in chosen}
+
+
+def _cached_realizations_ready(
+    cached: Any,
+    wanted: dict[str, str],
+    *,
+    n_realizations: int | None,
+) -> bool:
+    """True when the cache already holds the realizations this run asked for.
+
+    With a cap, extra cached seeds still count. Without a cap the file list
+    must match exactly, so a newly added catalog is computed.
+    """
+    if not isinstance(cached, dict):
+        return False
+    if n_realizations is None:
+        return cached == wanted
+    return all(cached.get(key) == fingerprint for key, fingerprint in wanted.items())
+
+
 def _common_seeds(
     step_pairs: list[tuple[int, Path]],
     methods: list[str],
+    n_realizations: int | None = None,
 ) -> list[int]:
     common: set[int] | None = None
     for _step_index, step_dir in step_pairs:
-        present = [_forecast_files(step_dir, method) for method in methods]
+        present = [
+            _limit_realizations(_forecast_files(step_dir, method), n_realizations)
+            for method in methods
+        ]
         if not all(present):
             continue
         both = set.intersection(*(set(files) for files in present))
@@ -1288,11 +2317,61 @@ def _method_dir(step_dir: Path, method: str) -> Path:
     return candidate
 
 
+def _active_inversion_id(step_dir: Path) -> str | None:
+    pointer = step_dir / "active_inversion.json"
+    if not pointer.is_file():
+        return None
+    try:
+        payload = json.loads(pointer.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    inv_id = payload.get("inv_id")
+    return str(inv_id) if inv_id else None
+
+
+def _active_parameters_file(step_dir: Path) -> Path | None:
+    """Parameter file for the inversion this step fitted or reused.
+
+    ``active_inversion.json`` stores an absolute path from the machine that
+    wrote the walk. When that path is missing, rebuild it under this horizon.
+    """
+    pointer = step_dir / "active_inversion.json"
+    if not pointer.is_file():
+        return None
+    try:
+        payload = json.loads(pointer.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    inv_id = str(payload.get("inv_id") or "")
+    stored = payload.get("parameters_json")
+    if stored:
+        stored_path = Path(str(stored))
+        if stored_path.is_file():
+            return stored_path
+        parts = stored_path.parts
+        for index, part in enumerate(parts):
+            if part.startswith("step_"):
+                local = step_dir.parent.joinpath(*parts[index:])
+                if local.is_file():
+                    return local
+                break
+    if inv_id:
+        local = step_dir / "inversions" / f"inv_{inv_id}" / f"parameters_{inv_id}.json"
+        if local.is_file():
+            return local
+    return None
+
+
 def _forecast_files(step_dir: Path, method: str) -> dict[int, Path]:
     folder = _method_dir(step_dir, method)
     if not folder.is_dir():
         return {}
     inv_dirs = sorted(path for path in folder.glob("inv_*") if path.is_dir())
+    active_id = _active_inversion_id(step_dir)
+    if active_id is not None:
+        preferred = folder / f"inv_{active_id}"
+        if preferred.is_dir() and any(preferred.glob(f"seed_*/{FORECAST_CATALOG_NAME}")):
+            inv_dirs = [preferred]
     if not inv_dirs:
         return {}
     found: dict[int, Path] = {}
@@ -1302,13 +2381,15 @@ def _forecast_files(step_dir: Path, method: str) -> dict[int, Path]:
 
 
 def _theta_from_step_dir(step_dir: Path) -> dict[str, Any] | None:
-    inv_dirs = sorted((step_dir / "inversions").glob("inv_*"))
-    if not inv_dirs:
-        return None
-    inv_id = inv_dirs[0].name.replace("inv_", "")
-    params_path = inv_dirs[0] / f"parameters_{inv_id}.json"
-    if not params_path.is_file():
-        return None
+    params_path = _active_parameters_file(step_dir)
+    if params_path is None:
+        inv_dirs = sorted((step_dir / "inversions").glob("inv_*"))
+        if not inv_dirs:
+            return None
+        inv_id = inv_dirs[0].name.replace("inv_", "")
+        params_path = inv_dirs[0] / f"parameters_{inv_id}.json"
+        if not params_path.is_file():
+            return None
     payload = json.loads(params_path.read_text(encoding="utf-8"))
     theta = payload.get("final_parameters")
     if not isinstance(theta, dict) or "shape_coords" not in payload:
@@ -1363,6 +2444,25 @@ def _json_fingerprint(payload: Any) -> str:
 
 def _array_name(method: str, seed: int) -> str:
     return f"{method}__{int(seed)}"
+
+
+def _arrays_cover_files(array_path: Path, file_fps: dict[str, str]) -> bool:
+    """True when every forecast file has a stored triggered-count array.
+
+    An empty catalog is stored as zeros. A missing name means that realization
+    was skipped and the step still needs to be filled.
+    """
+    if not array_path.is_file():
+        return False
+    with np.load(array_path) as stored:
+        names = set(stored.files)
+    if "background" not in names:
+        return False
+    for key in file_fps:
+        method, seed_text = key.split("/", 1)
+        if _array_name(method, int(seed_text)) not in names:
+            return False
+    return True
 
 
 def _frame_lon_lat_mag(
