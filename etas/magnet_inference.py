@@ -20,8 +20,10 @@ from eq_mag_prediction.forecasting import one_region_model
 from eq_mag_prediction.utilities import geometry
 from tqdm import tqdm
 
+import etas.kumaraswamy_sampling as kumaraswamy_sampling
 import etas.magnet_encoder_incremental as magnet_encoder_incremental
 import etas.magnet_inference_cache as magnet_inference_cache
+import etas.utility_functions as utility_functions
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +70,25 @@ def _sample_from_model_prediction(
     shift: float,
     stretch: float,
     statistic: str = "sample",
+    sampler: str = kumaraswamy_sampling.DEFAULT_MAGNITUDE_SAMPLER,
+    rng: np.random.Generator | None = None,
 ) -> float:
+    resolved_sampler = kumaraswamy_sampling.normalize_magnitude_sampler(sampler)
+    if statistic == "sample" and resolved_sampler == "numpy":
+        raw_pred = (
+            model_prediction.numpy()
+            if hasattr(model_prediction, "numpy")
+            else model_prediction
+        )
+        pred_arr = np.asarray(raw_pred, dtype=np.float64)
+        if pred_arr.ndim == 1:
+            pred_arr = pred_arr.reshape(1, -1)
+        mag_rng = rng if rng is not None else utility_functions.get_magnitude_rng()
+        normalized = float(
+            kumaraswamy_sampling.sample_kumaraswamy_mixture(pred_arr, mag_rng)[0]
+        )
+        return magnitude_from_normalized(normalized, shift=shift, stretch=stretch)
+
     pdf_inst = metrics.kumaraswamy_mixture_instance(model_prediction)
     if statistic == "sample":
         result = pdf_inst.sample()
@@ -87,11 +107,16 @@ def _sample_from_model_prediction(
 class MagnetInferenceSession:
     """One warmed MAGNET checkpoint (model + scalers) per ``model_dir``."""
 
+    magnitude_sampler: str = kumaraswamy_sampling.DEFAULT_MAGNITUDE_SAMPLER
+    _magnitude_rng: np.random.Generator | None = None
+    _magnitude_rng_epoch: int = -1
+
     def __init__(
         self,
         model_dir: str | Path,
         *,
         cache_dir_override: str | Path | None = None,
+        magnitude_sampler: str = kumaraswamy_sampling.DEFAULT_MAGNITUDE_SAMPLER,
     ):
         self.model_dir = Path(model_dir).expanduser().resolve()
         self.cache_dir = feature_cache_dir(self.model_dir, cache_dir_override)
@@ -112,6 +137,28 @@ class MagnetInferenceSession:
             None
         )
         self._tf_predict = None
+        self.magnitude_sampler = kumaraswamy_sampling.normalize_magnitude_sampler(
+            magnitude_sampler
+        )
+        self._magnitude_rng = None
+        self._magnitude_rng_epoch = -1
+
+    def set_magnitude_sampler(self, sampler: str) -> None:
+        self.magnitude_sampler = kumaraswamy_sampling.normalize_magnitude_sampler(
+            sampler
+        )
+
+    def set_magnitude_rng(self, rng: np.random.Generator | None) -> None:
+        self._magnitude_rng = rng
+        self._magnitude_rng_epoch = utility_functions.magnitude_rng_epoch()
+
+    def _resolve_magnitude_rng(self) -> np.random.Generator:
+        if (
+            self._magnitude_rng is not None
+            and self._magnitude_rng_epoch == utility_functions.magnitude_rng_epoch()
+        ):
+            return self._magnitude_rng
+        return utility_functions.get_magnitude_rng()
 
     def clear_prediction_buffer(self) -> None:
         self._prediction_buffer.clear()
@@ -389,6 +436,8 @@ class MagnetInferenceSession:
                     shift=self.magnitude_shift,
                     stretch=self.pdf_support_stretch,
                     statistic="sample",
+                    sampler=self.magnitude_sampler,
+                    rng=self._resolve_magnitude_rng(),
                 )
                 sampled_magnitudes[int(orig_i)] = sampled_magnitude
                 if record:
@@ -409,7 +458,7 @@ class MagnetInferenceSession:
                     )
                 self._incremental_state.append_row(
                     {
-                        "time": pd.to_datetime(int(time_value), unit="s"),
+                        "time": int(time_value),
                         "longitude": lng,
                         "latitude": lat,
                         "magnitude": sampled_magnitude,
@@ -449,6 +498,8 @@ class MagnetInferenceSession:
                 shift=self.magnitude_shift,
                 stretch=self.pdf_support_stretch,
                 statistic="sample",
+                sampler=self.magnitude_sampler,
+                rng=self._resolve_magnitude_rng(),
             )
             sampled_magnitudes[int(orig_i)] = sampled_magnitude
             if record:
@@ -503,7 +554,7 @@ class MagnetInferenceSession:
         for position in order:
             row = events.iloc[int(position)]
             payload = {
-                "time": pd.to_datetime(int(times[int(position)]), unit="s"),
+                "time": int(times[int(position)]),
                 "longitude": float(row["longitude"]),
                 "latitude": float(row["latitude"]),
                 "magnitude": float(row["magnitude"]),
@@ -557,7 +608,7 @@ class MagnetInferenceSession:
                 pred_rows.append(pred)
                 self._incremental_state.append_row(
                     {
-                        "time": pd.to_datetime(time_value, unit="s"),
+                        "time": int(time_value),
                         "longitude": lng,
                         "latitude": lat,
                         "magnitude": float(magnitudes[int(position)]),
@@ -591,6 +642,16 @@ class MagnetMagnitudeGenerator:
         """True after FeatureState has been synced at least once this session."""
         return bool(getattr(self.session, "_thinning_features_warm", False))
 
+    @property
+    def magnitude_sampler(self) -> str:
+        return self.session.magnitude_sampler
+
+    def set_magnitude_sampler(self, sampler: str) -> None:
+        self.session.set_magnitude_sampler(sampler)
+
+    def set_magnitude_rng(self, rng: np.random.Generator | None) -> None:
+        self.session.set_magnitude_rng(rng)
+
     def __call__(
         self,
         n: int,
@@ -619,6 +680,7 @@ def get_magnet_generator(
     model_dir: str | Path,
     *,
     cache_dir_override: str | Path | None = None,
+    magnitude_sampler: str | None = None,
 ) -> MagnetMagnitudeGenerator:
     """Return a process-cached :class:`MagnetMagnitudeGenerator` for ``model_dir``."""
     key = str(Path(model_dir).expanduser().resolve())
@@ -626,7 +688,14 @@ def get_magnet_generator(
         _SESSIONS[key] = MagnetInferenceSession(
             key,
             cache_dir_override=cache_dir_override,
+            magnitude_sampler=(
+                kumaraswamy_sampling.DEFAULT_MAGNITUDE_SAMPLER
+                if magnitude_sampler is None
+                else magnitude_sampler
+            ),
         )
+    elif magnitude_sampler is not None:
+        _SESSIONS[key].set_magnitude_sampler(magnitude_sampler)
     return MagnetMagnitudeGenerator(_SESSIONS[key])
 
 
@@ -635,12 +704,14 @@ def warm_magnet_session(
     *,
     feature_cache_dir: str | Path | None = None,
     force_recalculate: bool = False,
+    magnitude_sampler: str | None = None,
 ) -> MagnetMagnitudeGenerator:
     """Pre-load model and ensure on-disk scaler cache before thinning simulation."""
     print(f"Pre-warming MAGNET session for {model_dir}", flush=True)
     generator = get_magnet_generator(
         model_dir,
         cache_dir_override=feature_cache_dir,
+        magnitude_sampler=magnitude_sampler,
     )
     generator.session.warm(force_recalculate=force_recalculate)
     return generator

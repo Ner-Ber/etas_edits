@@ -69,6 +69,7 @@ _REALIZATION_META_KEYS = (
     "testwindow_end",
     "thinning_magnitude_generator",
     "thinning_model_dir",
+    "magnitude_sampler",
     "max_forecast_events",
 )
 
@@ -189,6 +190,7 @@ def thinning_settings_for_method(
     generator = cat_cmp.resolve_thinning_magnitude_generator(
         **thin_cfg,
         repo_root=repo_root,
+        magnitude_sampler=cat_cmp.magnitude_sampler_from_config(cfg),
     )
     return thin_cfg, generator
 
@@ -1175,6 +1177,8 @@ def main(argv: list[str] | None = None) -> int:
             }
         thin_cfg, thinning_mag_gen = thinning_settings_for_method(cfg, method, repo_root)
         if method == METHOD_FINE:
+            mag_sampler = cat_cmp.magnitude_sampler_from_config(cfg)
+            thin_mag_meta["magnitude_sampler"] = mag_sampler
             print(
                 f"Stage: thinning magnitude generator = MAGNET ({thin_cfg['model_dir']})",
                 flush=True,
@@ -1188,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
             magnet_inference.warm_magnet_session(
                 thin_cfg["model_dir"],
                 feature_cache_dir=cfg.get("magnet_feature_cache_dir"),
+                magnitude_sampler=mag_sampler,
             )
 
     forecast_methods = forecast_methods_for(method)

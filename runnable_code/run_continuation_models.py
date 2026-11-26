@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 from shapely.geometry import Polygon
 
+import etas.kumaraswamy_sampling as kumaraswamy_sampling
 import etas.utility_functions as utility_functions
 
 import continuation_config
@@ -469,6 +470,7 @@ def magnet_section(cfg: dict) -> dict:
             "general_gin_config_path": None,
             "encoder_filter": None,
             "use_depth_as_feature": None,
+            "magnitude_sampler": kumaraswamy_sampling.DEFAULT_MAGNITUDE_SAMPLER,
             "post_train_report": False,
             "report": {},
         }
@@ -511,6 +513,9 @@ def magnet_section(cfg: dict) -> dict:
         "batch_size": section.get("batch_size"),
         "encoder_filter": normalize_encoder_filter(section.get("encoder_filter")),
         "use_depth_as_feature": use_depth,
+        "magnitude_sampler": kumaraswamy_sampling.normalize_magnitude_sampler(
+            section.get("magnitude_sampler")
+        ),
         "post_train_report": post_train_report,
         "report": report,
     }
@@ -906,6 +911,7 @@ def expected_meta_for_method(
     max_forecast_events: int | None = None,
     rng_seed: int | None = None,
     step_index: int | None = None,
+    magnitude_sampler: str | None = None,
 ) -> dict:
     meta = ens.expected_realization_meta(
         seed=seed,
@@ -927,6 +933,12 @@ def expected_meta_for_method(
     elif ens.method_uses_magnet(method):
         meta["thinning_magnitude_generator"] = "MAGNET_magnitude"
         meta["thinning_model_dir"] = str(magnet_model_dir) if magnet_model_dir else None
+        resolved_sampler = (
+            kumaraswamy_sampling.normalize_magnitude_sampler(magnitude_sampler)
+            if magnitude_sampler is not None
+            else magnet_section(cfg)["magnitude_sampler"]
+        )
+        meta["magnitude_sampler"] = resolved_sampler
     else:
         meta["thinning_magnitude_generator"] = None
         meta["thinning_model_dir"] = None
@@ -1356,7 +1368,10 @@ def main(argv: list[str] | None = None) -> int:
             magnet_inference.warm_magnet_session(
                 str(magnet_model_dir),
                 feature_cache_dir=cfg.get("magnet_feature_cache_dir"),
+                magnitude_sampler=magnet["magnitude_sampler"],
             )
+            if hasattr(thinning_mag_gen, "set_magnitude_sampler"):
+                thinning_mag_gen.set_magnitude_sampler(magnet["magnitude_sampler"])
 
         forecast_methods = ens.forecast_methods_for(method)
         print(
@@ -1377,6 +1392,11 @@ def main(argv: list[str] | None = None) -> int:
                 max_forecast_events=max_forecast_events,
                 rng_seed=rng_seed if step_index is not None else None,
                 step_index=step_index,
+                magnitude_sampler=(
+                    magnet["magnitude_sampler"]
+                    if ens.method_uses_magnet(method)
+                    else None
+                ),
             )
             cached_dir = find_cached_run_dir(
                 output_root,
@@ -1405,6 +1425,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"  seed={seed}: simulating → {run_dir}", flush=True)
             utility_functions.seed_forecast_rng(rng_seed)
+            if hasattr(thinning_mag_gen, "set_magnitude_rng"):
+                thinning_mag_gen.set_magnitude_rng(
+                    utility_functions.derive_magnitude_rng(rng_seed)
+                )
             etas_catalog, thinning_catalog = compare.run_forecasts(
                 etas_inversion=etas_inversion,
                 history_df=history_df,
