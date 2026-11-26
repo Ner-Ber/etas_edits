@@ -43,6 +43,7 @@ import numpy as np
 import pandas as pd
 from shapely.geometry import Polygon
 
+import etas.kumaraswamy_sampling as kumaraswamy_sampling
 import etas.rate_simulation as rate_simulation
 import etas.utility_functions as utility_functions
 
@@ -674,12 +675,23 @@ def thinning_magnitude_config_from_dict(cfg: dict) -> dict:
     }
 
 
+def magnitude_sampler_from_config(cfg: dict) -> str:
+    """Resolve ``magnet.magnitude_sampler`` (default ``'numpy'``)."""
+    section = cfg.get("magnet")
+    raw = section.get("magnitude_sampler") if isinstance(section, dict) else None
+    if raw is None:
+        raw = cfg.get("magnitude_sampler")
+    return kumaraswamy_sampling.normalize_magnitude_sampler(raw)
+
+
 def thinning_magnitude_meta(cfg: dict, repo_root: pathlib.Path) -> dict:
     """Cache-key metadata for thinning magnitude generator settings."""
     thin = thinning_magnitude_config_from_dict(cfg)
     meta = {"thinning_magnitude_generator": thin["magnitude_generator"]}
     if thin["model_dir"] is not None:
         meta["thinning_model_dir"] = str(_resolve_path(repo_root, thin["model_dir"]))
+    if thin["magnitude_generator"] == "MAGNET_magnitude":
+        meta["magnitude_sampler"] = magnitude_sampler_from_config(cfg)
     return meta
 
 
@@ -688,6 +700,7 @@ def resolve_thinning_magnitude_generator(
     magnitude_generator: str = "simulate_magnitudes",
     model_dir: str | pathlib.Path | None = None,
     repo_root: pathlib.Path | None = None,
+    magnitude_sampler: str | None = None,
 ):
     """Resolve thinning continuation magnitude generator (supports MAGNET_magnitude)."""
     kwargs: dict = {}
@@ -704,7 +717,10 @@ def resolve_thinning_magnitude_generator(
     if magnitude_generator == "MAGNET_magnitude":
         import etas.magnet_inference as magnet_inference
 
-        return magnet_inference.get_magnet_generator(kwargs["model_dir"])
+        gen = magnet_inference.get_magnet_generator(kwargs["model_dir"])
+        if magnitude_sampler is not None and hasattr(gen, "set_magnitude_sampler"):
+            gen.set_magnitude_sampler(magnitude_sampler)
+        return gen
 
     import etas.simulation as simulation
 
@@ -950,6 +966,10 @@ def run_forecasts(
             flush=True,
         )
         utility_functions.seed_forecast_rng(seed)
+        if hasattr(thinning_magnitude_generator, "set_magnitude_rng"):
+            thinning_magnitude_generator.set_magnitude_rng(
+                utility_functions.derive_magnitude_rng(seed)
+            )
         thinning_cont = rate_simulation.simulate_catalog_continuation_thinning(
             auxiliary_catalog=auxiliary_catalog,
             auxiliary_end=forecast_start_dt,
@@ -1217,9 +1237,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     thin_mag_settings = thinning_magnitude_config_from_dict(cfg)
+    mag_sampler = (
+        magnitude_sampler_from_config(cfg)
+        if thin_mag_settings["magnitude_generator"] == "MAGNET_magnitude"
+        else None
+    )
     thinning_mag_gen = resolve_thinning_magnitude_generator(
         **thin_mag_settings,
         repo_root=repo_root,
+        magnitude_sampler=mag_sampler,
     )
     if thin_mag_settings["magnitude_generator"] == "MAGNET_magnitude":
         import etas.magnet_inference as magnet_inference
@@ -1231,6 +1257,7 @@ def main(argv: list[str] | None = None) -> int:
         magnet_inference.warm_magnet_session(
             thin_mag_settings["model_dir"],
             feature_cache_dir=cfg.get("magnet_feature_cache_dir"),
+            magnitude_sampler=mag_sampler,
         )
 
     print(f"Stage: running forecast continuations (seed={seed})...", flush=True)

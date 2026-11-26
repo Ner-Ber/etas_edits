@@ -13,6 +13,8 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+import etas.kumaraswamy_sampling as kumaraswamy_sampling
+
 EARTH_RADIUS_KM = 6.3781e3
 
 
@@ -235,20 +237,57 @@ def derive_step_rng_seed(seed: int, step_index: int) -> int:
     return 1 + (raw % ((1 << 31) - 1))
 
 
-def seed_forecast_rng(seed: int, *, tensorflow: bool = True) -> None:
-    """Seed NumPy and (when available) TensorFlow RNGs for forecast continuation.
+_MAGNITUDE_RNG: np.random.Generator | None = None
+_MAGNITUDE_RNG_EPOCH: int = 0
 
-    Ogata thinning uses ``np.random``; MAGNET Kumaraswamy magnitude sampling uses
-    TensorFlow. Both must be seeded for reproducible thinning+MAGNET realizations.
+
+def derive_magnitude_rng(rng_seed: int) -> np.random.Generator:
+    """Create a dedicated NumPy Generator for MAGNET magnitude sampling.
+
+    Derived via ``SeedSequence([int(rng_seed), 1])`` so magnitude draws never
+    consume from global ``np.random`` (Ogata thinning) or TensorFlow.
     """
-    np.random.seed(int(seed))
+    return kumaraswamy_sampling.derive_magnitude_rng(rng_seed)
+
+
+def seed_magnitude_rng(rng_seed: int) -> np.random.Generator:
+    """Reset the process-default dedicated MAGNET magnitude Generator."""
+    global _MAGNITUDE_RNG, _MAGNITUDE_RNG_EPOCH
+    _MAGNITUDE_RNG = derive_magnitude_rng(rng_seed)
+    _MAGNITUDE_RNG_EPOCH += 1
+    return _MAGNITUDE_RNG
+
+
+def get_magnitude_rng() -> np.random.Generator:
+    """Return the dedicated MAGNET magnitude Generator (never uses global np.random)."""
+    global _MAGNITUDE_RNG
+    if _MAGNITUDE_RNG is None:
+        _MAGNITUDE_RNG = np.random.default_rng()
+    return _MAGNITUDE_RNG
+
+
+def magnitude_rng_epoch() -> int:
+    """Monotonic counter incremented each time :func:`seed_magnitude_rng` runs."""
+    return _MAGNITUDE_RNG_EPOCH
+
+
+def seed_forecast_rng(seed: int, *, tensorflow: bool = True) -> None:
+    """Seed NumPy, dedicated magnitude Generator, and (when available) TensorFlow RNGs.
+
+    Ogata thinning uses global ``np.random``; NumPy MAGNET magnitude sampling uses
+    the dedicated ``Generator`` derived via ``SeedSequence([seed, 1])`` (leaving
+    global ``np.random`` untouched); legacy TFP magnitude sampling uses TensorFlow.
+    """
+    seed_int = int(seed)
+    np.random.seed(seed_int)
+    seed_magnitude_rng(seed_int)
     if not tensorflow:
         return
     try:
         import tensorflow as tf
     except ImportError:
         return
-    tf.random.set_seed(int(seed))
+    tf.random.set_seed(seed_int)
 
 
 def find_repo_root(start: str | pathlib.Path | None = None) -> pathlib.Path:
