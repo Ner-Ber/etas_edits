@@ -1,0 +1,25 @@
+{
+  "generated_from_commit": "6600545aa04e67225f3604ec5b1c312709baee8d",
+  "description": "Pre-change TFP FINE 0.5d continuation reference (2016-05-23 23:05:46 -> 2016-05-24 11:05:46, Nov 20 ETAS fit inv_2eb670020748186c and mc_depth/_repetition_0 checkpoint, seeds 10..12).",
+  "window_start": "2016-05-23 23:05:46",
+  "window_end": "2016-05-24 11:05:46",
+  "inversion_id": "2eb670020748186c",
+  "inversion_dir": "outputs/verify_step_rng_seed_fix/hauksson_56d/horizon_0.5d/step_000/inversions",
+  "model_dir": "outputs/benchmark_matrix/benchmark_full_20260801/hauksson/FINE_variants/mc_depth/magnet/model_9e2618ba26305201f75f50f798fd38c26f05bd5b/_repetition_0",
+  "a_h_resolution": 500,
+  "use_gpu": true,
+  "seeds": {
+    "10": {
+      "row_count": 0,
+      "sha256": "a76975a5e7d632b507ed82a66ef3d28268ab9681586e2262098629a23a951383"
+    },
+    "11": {
+      "row_count": 3,
+      "sha256": "2afde7043f2f9c75b8428d8a77e135f2aba4f6d0017a19272ddae4da76c57cdf"
+    },
+    "12": {
+      "row_count": 1,
+      "sha256": "0798ed1772970ede0ca0aecd1ecc70181419a40c842d448dcf71ad276a5d2bf1"
+    }
+  }
+}
