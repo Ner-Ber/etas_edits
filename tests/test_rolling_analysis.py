@@ -74,6 +74,53 @@ def test_magnitude_likelihood_cache_keeps_a_notebook_file_without_fingerprints(t
     )
 
 
+def test_likelihood_out_of_support_defaults_to_clamp_and_rejects_unknown_modes():
+    assert rolling_analysis._likelihood_out_of_support({}) == "clamp"
+    assert rolling_analysis._likelihood_out_of_support({"magnet": {}}) == "clamp"
+    assert rolling_analysis._likelihood_out_of_support(
+        {"magnet": {"likelihood_out_of_support": "Zero"}}
+    ) == "zero"
+    with pytest.raises(ValueError, match="likelihood_out_of_support"):
+        rolling_analysis._likelihood_out_of_support(
+            {"magnet": {"likelihood_out_of_support": "drop"}}
+        )
+
+
+def test_magnitude_likelihood_cache_is_recomputed_when_out_of_support_mode_changes(tmp_path):
+    (tmp_path / "model").mkdir()
+    meta = {
+        "model_dir": str(tmp_path / "model"),
+        "seeds": [0],
+        "methods": ["etas", "FINE"],
+        "n_steps": 1,
+    }
+    json_path = tmp_path / "magnitude_likelihoods.json"
+    csv_path = tmp_path / "magnitude_likelihoods.csv"
+    json_path.write_text(json.dumps(meta), encoding="utf-8")
+    pd.DataFrame({"population": ["test"], "fine_likelihood": [1.0]}).to_csv(csv_path, index=False)
+    assert rolling_analysis._magnitude_likelihoods_match(
+        json_path, csv_path, {**meta, "out_of_support": "clamp"}, "events", "theta",
+    )
+    assert not rolling_analysis._magnitude_likelihoods_match(
+        json_path, csv_path, {**meta, "out_of_support": "zero"}, "events", "theta",
+    )
+
+
+def test_fine_magnitude_density_handles_magnitudes_outside_the_support():
+    pytest.importorskip("tensorflow")
+    predictions = np.tile(
+        np.array([[1.2, 3.0, 30.0, 8.0, 0.7, 0.3]], dtype=np.float32), (5, 1),
+    )
+    magnitudes = np.array([2.4, 2.0, 5.0, 9.97, 12.0])
+    clamp = rolling_analysis._fine_magnitude_density(predictions, magnitudes, 2.4, 7.0, "clamp")
+    zero = rolling_analysis._fine_magnitude_density(predictions, magnitudes, 2.4, 7.0, "zero")
+    assert np.all(np.isfinite(clamp)) and np.all(clamp > 0.0)
+    np.testing.assert_allclose(clamp[3], clamp[4], rtol=1e-4)
+    np.testing.assert_allclose(clamp[0], clamp[1], rtol=1e-4)
+    np.testing.assert_array_equal(zero[:3], clamp[:3])
+    np.testing.assert_array_equal(zero[3:], [0.0, 0.0])
+
+
 def test_legacy_window_tests_record_seeds_without_rewriting_results(tmp_path):
     json_path = tmp_path / "window_tests.json"
     json_path.write_text(json.dumps({"num_simulations": 200}), encoding="utf-8")
