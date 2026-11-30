@@ -18,9 +18,10 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 ## Open
 
 ### `reconcile-hgx-inversion-interval-branch`
-- **Status:** blocked
+- **Status:** in_progress
 - **Added:** 2026-11-30
-- **Updated:** 2026-11-30
+- **Updated:** 2026-11-30 14:30
+- **Progress (2026-11-30 14:30):** HGX's 17 commits are on `personal-origin/backup/hgx-local-16911df` (`623dc14`; same code as `16911df` minus `input_data/anss_comcat_relm_etas.csv`, which exceeds GitHub's 100 MB limit and is still used by `config/rolling_continuation_anss_comcat_bayona.json`). Remote duplicates checked: `2f47ac9`/`b8f7c2c` identical, `402cfa2` differs only in `docs/CODE_TODO.md`, `6ff6ff6` is empty against `623dc14`. Built `personal-origin/reconcile/hgx-inversion-interval` = `623dc14` + `09c148d` (NumPy sampler) + `cd78c60` (v4 configs/scripts) + `d653dca` (`likelihood_out_of_support`); unit tests 221 pass, 18 errors identical to the pre-merge baseline (known upstream parity/environment issues). Old remote tip saved as `backup/hgx-remote-6ff6ff6`. Remaining: user approval to move remote `feature/hgx-inversion-interval` to `d653dca` (non-fast-forward); HGX resets its local branch to it, preserving the CSV.
 - **Goal:** Produce one `feature/hgx-inversion-interval` that HGX (`/data/neriberman/etas`) can fast-forward to, built on HGX's real history, so HGX gets the NumPy sampler and the Stage 3 out-of-support fix without rewriting the code that produced `full_v3`.
 - **Context:** Both branches fork at `8a4d2c2`. HGX local is at `16911df` with 17 commits never pushed; every `full_v3` walk step ran on `16911df` (TFP sampler, no `magnitude_sampler` key in any `realization_meta.json`). `personal-origin/feature/hgx-inversion-interval` is at `6ff6ff6` with 7 commits re-created on hanamel; several duplicate HGX commits ("Prepare Hauksson full test set… v3", "Derive independent per-step RNG seeds…"), new ones are `ea98e4e` (NumPy sampler), `e862697` (v4 configs/scripts), `6ff6ff6` (Stage 3 scoring sync). HGX's 17 commits are saved as a git bundle at `/data/neriberman/etas_backups/hgx-local-16911df.bundle` (SHA-256 `a90adde3…130d`, 44 MB, needs `8a4d2c2`). **Blocked** until that bundle is copied to hanamel (no SSH key from hanamel to HGX).
 - **Acceptance:**
