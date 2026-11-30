@@ -17,6 +17,43 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
+### `fix-fine-magnitude-density-upper-bound`
+- **Status:** open
+- **Added:** 2026-11-27
+- **Updated:** 2026-11-27
+- **Goal:** Handle magnitudes at or above `shift + stretch` (`shifted >= 1.0`) in `etas/rolling_analysis.py::_fine_magnitude_density` so Stage 3 `magnitude_likelihoods` scoring does not crash on untruncated ETAS/GR forecast draws, then resume and verify HGX `full_v3` Stage 3 scoring across all 6 horizons.
+- **Context:** On HGX `full_v3`, all 6 Stage 1 walk chunks for `0.5 d` (`seeds 0..29`) finished (`WALK_COMPLETE`), but Stage 3 scoring (`hfv3_score_0.5d_15030`) crashed with TFP `InvalidArgumentError: Sample must be less than or equal to 1` (`x = 1.081423`, i.e., $M \approx 9.97 > M_c + \text{stretch} = 2.4 + 7.0 = 9.4$). `magnitude_likelihoods` (`etas/rolling_analysis.py:1166-1181`) evaluates `_fine_magnitude_density` on both `FINE` and `etas` forecast events; untruncated GR in ETAS occasionally draws $M > 9.4$, and `_fine_magnitude_density` (`918-935`) only lower-clamps `shifted` at `1e-10` with no upper bound before calling `kumaraswamy_mixture_instance(...).log_prob(...)` (`eq_mag_prediction_clean-ifs/.../metrics.py` clamps at `[1e-10, 1 - 1e-10]`). Decide semantics (clamp to `1 - 1e-10` vs. return exact `0.0` outside support with downstream handling) before patching; scoring resumes cleanly from `magnitude_likelihoods.partial.csv`. Full breakdown, fix trade-offs, and HGX recovery details: `progress/Progress.md` (`## Nov 27, 2026` → `Stage 3 scoring crash on full_v3 0.5 d`).
+- **Acceptance:**
+  - Semantics decided (`[1e-10, 1 - 1e-10]` clamp vs. `0.0` outside support) and implemented in `etas/rolling_analysis.py::_fine_magnitude_density`.
+  - Regression unit test added in `tests/test_rolling_analysis.py` covering `M >= shift + stretch` and `M <= shift` without TFP `InvalidArgumentError`.
+  - All 6 HGX `full_v3` score logs (`300, 60, 7, 4, 1, 0.5 d`) checked; fix ported to `feature/hgx-inversion-interval`; failed `sbatch_hauksson_full_v3_score.sh` job(s) resumed to `SCORE_COMPLETE` + `AUDIT PASSED`.
+- **Key paths:**
+  - `etas/rolling_analysis.py` (`_fine_magnitude_density`, `_compute_magnitude_likelihoods`)
+  - `tests/test_rolling_analysis.py`
+  - `scripts/sbatch_hauksson_full_v3_score.sh`, `scripts/audit_hauksson_full_v3_horizon.py`
+  - `progress/Progress.md` (`## Nov 27, 2026`)
+
+### `rerun-fine-magnet-v4-numpy-vs-tfp`
+- **Status:** open
+- **Added:** 2026-11-26
+- **Updated:** 2026-11-26
+- **Goal:** Rerun the full rolling FINE/MAGNET pipeline top-to-bottom (A to Z: Stage 0 ETAS anchor inversions → Stage 1 rolling simulations across all 6 horizons `0.5, 1, 4, 7, 60, 300 d` and 30 seeds `0..29` → Stage 3 `analysis_cache/` scoring, `horizon_comparison/`, and `presentation_tables/`) with the new NumPy Kumaraswamy magnitude sampler + integer-timestamp ingest (`v4_numpy`), and compare end-to-end metrics, magnitude distributions, CSEP tests, and runtimes against the existing TFP `v3` campaign.
+- **Context:** The NumPy inverse-CDF magnitude sampler (`etas/kumaraswamy_sampling.py`, `magnet.magnitude_sampler="numpy"`) and integer-timestamp `IncrementalEncoderState.append_row` ingest are implemented and committed on `feature/rolling-fine-etas-forecasts` (`046d874`, `b3eed45`) and ported to `feature/hgx-inversion-interval` (`ea98e4e`, `e862697`, `6ff6ff6`). Isolated per-event MAGNET latency improved 4.86× (`17.29 → 3.56 ms/event`), TFP-mode parity matched `1,200/1,200` Nov 20 windows bit-for-bit (SHA-256), and 10-seed end-to-end verification (`outputs/verify_numpy_sampler_20261126/`, `results/verify_numpy_sampler_20261126/`) passed all 12/12 checks ($\le 2\text{ SEM}$ & KS $p > 0.01$) on both quiet 56 d (`0.5 d`, `7 d`) and Ridgecrest 7 d. Full `v4_numpy` configs and HGX Slurm submission scripts are prepared (not yet launched) writing strictly to new `outputs/*_v4_numpy*` roots so existing `v3` outputs remain untouched. Estimated runtime for full 6-horizon 30-seed `v4_numpy`: ~220–320 GPU-h (~31–46 wall-h on 7 HGX GPUs); pre-Ridgecrest 6-horizon: ~170–205 GPU-h (~24–29 wall-h on 7 GPUs).
+- **Acceptance:**
+  - `feature/rolling-fine-etas-forecasts` pushed and commits `046d874` + `b3eed45` cherry-picked onto HGX `/data/neriberman/etas` (`feature/hgx-inversion-interval`).
+  - Full `v4_numpy` rerun completed top-to-bottom across all 6 horizons (`0.5, 1, 4, 7, 60, 300 d`, 30 seeds `0..29`, `etas` + `FINE`) into `outputs/rolling_continuation_hauksson_full_v4_numpy*` (leaving `v3` untouched), with `audit_hauksson_full_v3_horizon.py` passing and `realization_meta.json` recording `magnitude_sampler="numpy"` everywhere.
+  - Stage 3 `analysis_cache/`, `horizon_comparison/`, and `presentation_tables/` built for `v4_numpy` and synced to `hanamel`.
+  - Side-by-side `v4_numpy` vs TFP `v3` comparison produced across all 6 horizons (counts, forecast mean $-\log p(m) \pm \text{SEM}$, tail `frac(M ≥ 5)`, pooled magnitude KS, space-time LL, CSEP N/M/S/L/Bayona metrics, and end-to-end wall-clock/MAGNET timing), confirming statistical agreement across the full test set.
+- **Key paths:**
+  - `etas/kumaraswamy_sampling.py`, `etas/magnet_inference.py`, `etas/utility_functions.py`
+  - `config/rolling_continuation_hauksson_full_v4_numpy.json`, `config/rolling_continuation_hauksson_full_v4_numpy_hgx.json`
+  - `config/rolling_continuation_hauksson_pre_ridgecrest_v4_numpy.json`, `config/rolling_continuation_hauksson_pre_ridgecrest_v4_numpy_hgx.json`, `config/rolling_continuation_hauksson_pre_ridgecrest_short_v4_numpy_hgx.json`
+  - `scripts/submit_hauksson_full_v4_numpy_hgx.sh`, `scripts/sbatch_hauksson_full_v4_numpy_preseed.sh`
+  - `scripts/audit_hauksson_full_v3_horizon.py`, `runnable_code/cache_rolling_analysis.py`, `runnable_code/cache_presentation_tables.py`
+  - `results/bench/fine_{sampler,ingest,per_event}_speedup.csv`, `results/verify_numpy_sampler_20261126/`
+  - `outputs/rolling_continuation_hauksson_full_v3/` (TFP reference; do not overwrite)
+  - `outputs/rolling_continuation_hauksson_full_v4_numpy/` (new `v4_numpy` target root)
+
 ### `residual-short-horizon-mag-ll`
 - **Status:** in_progress
 - **Added:** 2026-11-19
