@@ -245,6 +245,11 @@ _MAGNITUDE_LIKELIHOODS_CSV = "magnitude_likelihoods.csv"
 _MAGNITUDE_LIKELIHOODS_JSON = "magnitude_likelihoods.json"
 _MAGNITUDE_LIKELIHOODS_PARTIAL_CSV = "magnitude_likelihoods.partial.csv"
 _MAGNITUDE_LIKELIHOODS_PARTIAL_JSON = "magnitude_likelihoods.partial.json"
+_OUT_OF_SUPPORT_MODES = ("clamp", "zero")
+_DEFAULT_OUT_OF_SUPPORT = "clamp"
+_SUPPORT_BOTTOM = np.float32(1e-10)
+# 1 - 1e-10 rounds to 1.0 in float32, where the Kumaraswamy log density is not finite.
+_SUPPORT_TOP = np.nextafter(np.float32(1.0), np.float32(0.0))
 _LIKELIHOOD_COLUMNS = [
     "population", "source", "seed", "time_unix", "magnitude",
     "fine_likelihood", "etas_likelihood",
@@ -864,12 +869,31 @@ def _magnet_model_dir(config: dict[str, Any], repo_root: Path) -> Path | None:
     return model_dir
 
 
-def _magnitude_likelihood_meta(store: AnalysisStore, model_dir: Path) -> dict[str, Any]:
+def _likelihood_out_of_support(config: dict[str, Any]) -> str:
+    """``magnet.likelihood_out_of_support`` from the run config (default ``clamp``)."""
+    magnet = config.get("magnet")
+    raw = magnet.get("likelihood_out_of_support") if isinstance(magnet, dict) else None
+    if raw is None:
+        return _DEFAULT_OUT_OF_SUPPORT
+    mode = str(raw).strip().lower()
+    if mode not in _OUT_OF_SUPPORT_MODES:
+        raise ValueError(
+            f"magnet.likelihood_out_of_support must be one of {_OUT_OF_SUPPORT_MODES}; got {raw!r}"
+        )
+    return mode
+
+
+def _magnitude_likelihood_meta(
+    store: AnalysisStore,
+    model_dir: Path,
+    out_of_support: str = "clamp",
+) -> dict[str, Any]:
     return {
         "model_dir": str(Path(model_dir).resolve()),
         "seeds": [int(seed) for seed in store.seeds],
         "methods": list(store.methods),
         "n_steps": int(store.manifest.get("n_steps", 0)),
+        "out_of_support": out_of_support,
     }
 
 
@@ -901,6 +925,10 @@ def _magnitude_likelihoods_match(
         return False
     if int(stored.get("n_steps", -1)) != int(meta["n_steps"]):
         return False
+    if stored.get("out_of_support", _DEFAULT_OUT_OF_SUPPORT) != meta.get(
+        "out_of_support", _DEFAULT_OUT_OF_SUPPORT
+    ):
+        return False
     if "events_fp" in stored and stored["events_fp"] != events_fp:
         return False
     if "theta_fp" in stored and stored["theta_fp"] != theta_fp:
@@ -915,13 +943,22 @@ def _write_likelihood_frame(path: Path, frame: pd.DataFrame) -> None:
     tmp.replace(path)
 
 
-def _fine_magnitude_density(predictions, magnitudes, shift, stretch) -> np.ndarray:
+def _fine_magnitude_density(
+    predictions,
+    magnitudes,
+    shift,
+    stretch,
+    out_of_support: str = "clamp",
+) -> np.ndarray:
     """Per-event density from metrics.kumaraswamy_mixture_instance.
 
     Same shift, stretch, and log Jacobian as
-    metrics.MinusLoglikelihoodConstShiftStretchLoss.
+    metrics.MinusLoglikelihoodConstShiftStretchLoss. MAGNET's support is
+    ``(shift, shift + stretch)``; untruncated ETAS draws can exceed the top.
+    ``out_of_support="clamp"`` evaluates those at the largest float32 below the
+    edge; ``"zero"`` returns density 0. Magnitudes at or below ``shift`` are
+    always clamped, since catalog events sit exactly on ``mc``.
     """
-    import tensorflow as tf
     from eq_mag_prediction.forecasting import metrics
 
     variable = metrics.kumaraswamy_mixture_instance(
@@ -930,9 +967,12 @@ def _fine_magnitude_density(predictions, magnitudes, shift, stretch) -> np.ndarr
     shifted = (
         np.asarray(magnitudes, dtype=np.float32).reshape(-1) - np.float32(shift)
     ) / np.float32(stretch)
-    shifted = tf.maximum(shifted, np.float32(1e-10))
-    log_density = variable.log_prob(tf.cast(shifted, variable.dtype)) - np.log(float(stretch))
-    return np.asarray(np.exp(log_density), dtype=float).reshape(-1)
+    clamped = np.clip(shifted, _SUPPORT_BOTTOM, _SUPPORT_TOP).astype(np.float32)
+    log_density = np.asarray(variable.log_prob(clamped), dtype=np.float64) - np.log(float(stretch))
+    density = np.exp(log_density).reshape(-1)
+    if out_of_support == "zero":
+        density[shifted > _SUPPORT_TOP] = 0.0
+    return density
 
 
 def _gutenberg_richter_likelihood(times, magnitudes, window_beta: pd.DataFrame) -> np.ndarray:
@@ -1003,6 +1043,7 @@ def _compute_magnitude_likelihoods(
             pass
 
     cache_dir = store.cache_dir
+    out_of_support = meta.get("out_of_support", _DEFAULT_OUT_OF_SUPPORT)
     csv_path = cache_dir / _MAGNITUDE_LIKELIHOODS_CSV
     json_path = cache_dir / _MAGNITUDE_LIKELIHOODS_JSON
     partial_csv = cache_dir / _MAGNITUDE_LIKELIHOODS_PARTIAL_CSV
@@ -1025,6 +1066,7 @@ def _compute_magnitude_likelihoods(
         and int(partial_meta.get("n_steps", -1)) == int(meta["n_steps"])
         and partial_meta.get("events_fp") == events_fp
         and partial_meta.get("theta_fp") == theta_fp
+        and partial_meta.get("out_of_support", _DEFAULT_OUT_OF_SUPPORT) == out_of_support
     )
     observed_done = bool(partial_meta.get("observed", False)) if resume else False
     if resume and observed_done:
@@ -1097,7 +1139,9 @@ def _compute_magnitude_likelihoods(
                 "seed": -1,
                 "time_unix": times.astype(np.int64),
                 "magnitude": magnitudes,
-                "fine_likelihood": _fine_magnitude_density(predictions, magnitudes, shift, stretch),
+                "fine_likelihood": _fine_magnitude_density(
+                    predictions, magnitudes, shift, stretch, out_of_support,
+                ),
                 "etas_likelihood": _gutenberg_richter_likelihood(times, magnitudes, window_beta),
             }))
         observed = pd.concat(observed_rows, ignore_index=True)
@@ -1174,6 +1218,7 @@ def _compute_magnitude_likelihoods(
                         part["magnitude"],
                         shift,
                         stretch,
+                        out_of_support,
                     ),
                     "etas_likelihood": _gutenberg_richter_likelihood(
                         part["time"], part["magnitude"], window_beta,
@@ -1224,7 +1269,7 @@ def magnitude_likelihoods(
             return pd.read_csv(csv_path)
         return pd.DataFrame(columns=_LIKELIHOOD_COLUMNS)
 
-    meta = _magnitude_likelihood_meta(store, model_dir)
+    meta = _magnitude_likelihood_meta(store, model_dir, _likelihood_out_of_support(config))
     events_fp = _background_prob_events_fp(store.cache_dir, meta["methods"], meta["seeds"])
     theta_fp = _step_theta_fp(store.cache_dir)
     if (

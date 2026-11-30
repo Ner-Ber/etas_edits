@@ -17,10 +17,23 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
+### `reconcile-hgx-inversion-interval-branch`
+- **Status:** blocked
+- **Added:** 2026-11-30
+- **Updated:** 2026-11-30
+- **Goal:** Produce one `feature/hgx-inversion-interval` that HGX (`/data/neriberman/etas`) can fast-forward to, built on HGX's real history, so HGX gets the NumPy sampler and the Stage 3 out-of-support fix without rewriting the code that produced `full_v3`.
+- **Context:** Both branches fork at `8a4d2c2`. HGX local is at `16911df` with 17 commits never pushed; every `full_v3` walk step ran on `16911df` (TFP sampler, no `magnitude_sampler` key in any `realization_meta.json`). `personal-origin/feature/hgx-inversion-interval` is at `6ff6ff6` with 7 commits re-created on hanamel; several duplicate HGX commits ("Prepare Hauksson full test set… v3", "Derive independent per-step RNG seeds…"), new ones are `ea98e4e` (NumPy sampler), `e862697` (v4 configs/scripts), `6ff6ff6` (Stage 3 scoring sync). HGX's 17 commits are saved as a git bundle at `/data/neriberman/etas_backups/hgx-local-16911df.bundle` (SHA-256 `a90adde3…130d`, 44 MB, needs `8a4d2c2`). **Blocked** until that bundle is copied to hanamel (no SSH key from hanamel to HGX).
+- **Acceptance:**
+  - Bundle fetched on hanamel as `restore/hgx-local-16911df`; per-commit comparison against the 7 remote commits written up.
+  - New branch = `16911df` + only the genuinely new changes (NumPy sampler, v4 configs/scripts, Stage 3 sync, `likelihood_out_of_support`), tests passing; pushed so HGX can `git pull --ff-only`.
+  - `16911df` also pushed to a backup ref on `personal-origin`.
+- **Key paths:** `etas/kumaraswamy_sampling.py`, `etas/magnet_inference.py`, `etas/rolling_analysis.py`, `config/rolling_continuation_hauksson_*v4_numpy*.json`, `scripts/*v4_numpy*`, `docs/HGX_HAUKSSON_FULL_V3_RUNBOOK.md`
+
 ### `fix-fine-magnitude-density-upper-bound`
-- **Status:** open
+- **Status:** in_progress
 - **Added:** 2026-11-27
-- **Updated:** 2026-11-27
+- **Updated:** 2026-11-30
+- **Progress (2026-11-30):** Semantics decided: clamp to the edge by default, configurable via `magnet.likelihood_out_of_support` (`"clamp"` | `"zero"`) in the run config. Implemented in `etas/rolling_analysis.py` (`_likelihood_out_of_support`, `_fine_magnitude_density`; mode stored in `magnitude_likelihoods*.json`, missing key = `clamp`, so existing finished caches stay valid) with tests in `tests/test_rolling_analysis.py`; flag added to the `*_v4_numpy*` configs. On the 3,407 Hauksson test predictions, clamp gives finite density everywhere (worst $-\log p \approx 30.2$ for $M \ge 9.4$). HGX status: 300/60/7/4/1 d `SCORE_COMPLETE` + `AUDIT PASSED`; 0.5 d stopped at `completed_steps` 2531/2634. Remaining: port via `reconcile-hgx-inversion-interval-branch`, resume 0.5 d scoring.
 - **Goal:** Handle magnitudes at or above `shift + stretch` (`shifted >= 1.0`) in `etas/rolling_analysis.py::_fine_magnitude_density` so Stage 3 `magnitude_likelihoods` scoring does not crash on untruncated ETAS/GR forecast draws, then resume and verify HGX `full_v3` Stage 3 scoring across all 6 horizons.
 - **Context:** On HGX `full_v3`, all 6 Stage 1 walk chunks for `0.5 d` (`seeds 0..29`) finished (`WALK_COMPLETE`), but Stage 3 scoring (`hfv3_score_0.5d_15030`) crashed with TFP `InvalidArgumentError: Sample must be less than or equal to 1` (`x = 1.081423`, i.e., $M \approx 9.97 > M_c + \text{stretch} = 2.4 + 7.0 = 9.4$). `magnitude_likelihoods` (`etas/rolling_analysis.py:1166-1181`) evaluates `_fine_magnitude_density` on both `FINE` and `etas` forecast events; untruncated GR in ETAS occasionally draws $M > 9.4$, and `_fine_magnitude_density` (`918-935`) only lower-clamps `shifted` at `1e-10` with no upper bound before calling `kumaraswamy_mixture_instance(...).log_prob(...)` (`eq_mag_prediction_clean-ifs/.../metrics.py` clamps at `[1e-10, 1 - 1e-10]`). Decide semantics (clamp to `1 - 1e-10` vs. return exact `0.0` outside support with downstream handling) before patching; scoring resumes cleanly from `magnitude_likelihoods.partial.csv`. Full breakdown, fix trade-offs, and HGX recovery details: `progress/Progress.md` (`## Nov 27, 2026` → `Stage 3 scoring crash on full_v3 0.5 d`).
 - **Acceptance:**

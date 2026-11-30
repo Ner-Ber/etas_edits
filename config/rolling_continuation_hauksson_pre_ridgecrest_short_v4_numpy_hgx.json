@@ -50,6 +50,7 @@
         "depth_source_catalog": "/data/neriberman/magnet_ingested/hauksson.csv",
         "save_predictions": false,
         "prediction_statistics": "sample",
-        "magnitude_sampler": "numpy"
+        "magnitude_sampler": "numpy",
+        "likelihood_out_of_support": "clamp"
     }
 }
